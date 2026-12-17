@@ -2223,6 +2223,20 @@ sandbox:
 #   # environment:
 #   #   PYTHONUNBUFFERED: "1"
 
+# Option 9: FinShield native Windows sandbox (development branch)
+# Install FinShield and prepare its permissions separately. Use an installed
+# copy of this branch's harness in a protected Python environment.
+# macOS and Linux adapters are not implemented yet.
+# sandbox:
+#   use: deerflow.community.finshield:FinShieldSandboxProvider
+#   executable: C:/Program Files/FinSAFE/finsafe.exe
+#   effective: C:/ProgramData/FinSAFE/config/effective.yaml
+#   python: C:/path/to/protected-venv/Scripts/python.exe
+#   shell: C:/Windows/System32/cmd.exe
+#   workspace_root: C:/projects/deerflow-workspaces
+#   # environment:
+#   #   PYTHONUNBUFFERED: "1"
+
 # ============================================================================
 # Subagents Configuration
 # ============================================================================

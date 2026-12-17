@@ -1,0 +1,50 @@
+"""FinShield's inherited async lifecycle must keep filesystem/process IO off-loop."""
+
+import asyncio
+import json
+import subprocess
+import threading
+
+import pytest
+from blockbuster import BlockingError
+
+from deerflow.community.finshield.provider import FinShieldSandboxProvider
+
+
+def make_provider(root):
+    return FinShieldSandboxProvider(executable="finsafe.exe", effective="effective.yaml", python="python.exe", shell="cmd.exe", workspace_root=root)
+
+
+@pytest.mark.asyncio
+async def test_finshield_acquire_async_runs_io_off_loop(tmp_path, monkeypatch):
+    calls = []
+    loop_thread = threading.get_ident()
+
+    def run(command, **kwargs):
+        calls.append(threading.get_ident())
+        envelope = {
+            "envelope": {
+                "inner": {
+                    "exit_code": 0,
+                    "stdout": json.dumps({"appcontainer": True, "result": None}),
+                    "attestation": {"backend": "windows_appcontainer", "degraded_execution": False},
+                }
+            }
+        }
+        return subprocess.CompletedProcess(command, 0, json.dumps(envelope).encode(), b"")
+
+    monkeypatch.setattr("deerflow.community.finshield.provider.subprocess.run", run)
+    provider = make_provider(tmp_path)
+    sandbox_id = await provider.acquire_async("thread", user_id="user")
+    assert await asyncio.to_thread((tmp_path / sandbox_id).is_dir)
+    assert calls and all(thread != loop_thread for thread in calls)
+    assert provider.get_scoped(sandbox_id, thread_id="thread", user_id="user") is not None
+    provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_finshield_sync_acquire_on_loop_trips_gate(tmp_path):
+    provider = make_provider(tmp_path)
+    with pytest.raises(BlockingError):
+        provider.acquire("thread", user_id="user")
+    provider.shutdown()
