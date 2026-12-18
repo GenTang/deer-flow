@@ -36,6 +36,8 @@ requires an enforce-mode Seatbelt launch attestation, profile digest, resolved
 `mac-seatbelt` profile and `fallback_used: false`. The worker also queries its
 actual sandbox state before dispatch. No ordinary host execution is accepted.
 
+The provider explicitly selects `--stdio capture` for its JSON result and
+attestation protocol, overriding the policy's stdio default on every platform.
 The macOS CLI closes stdin in capture mode. Requests therefore use unique mode
 0600 files in the workspace, with SHA-256 digests passed separately in argv. The
 worker verifies and removes the request before running the operation; the parent
@@ -98,12 +100,22 @@ files. The Gateway owns explicit upload and thread deletion.
 
 ## Runtime limits under review
 
-The macOS CLI capture implementation waits for the child before draining its
-pipes. Large responses can block. Its policy timeout also kills only the direct
-child; a command in a separate session can remain running. These are native CLI
-issues. Fix and test them in FinShield rather than adding response-file transfers
-or a process supervisor to this provider. macOS is not ready for submission until
-large-output and earlier-policy-deadline cases pass on a native host.
+The CLI must drain both captured pipes while the worker runs and clean up owned
+descendants when execution ends. Older macOS CLI implementations wait before
+reading and kill only the direct child on timeout. They can block on large
+responses or leave separate-session commands running. Use a build containing
+FinSAFE #1355/#1356 corrections; the provider does not add a second supervisor.
+
+Local source acceptance on 2026-12-18 used personal and managed FinSAFE builds
+on macOS 26.6.1 Apple Silicon: direct provider calls returned about 2 MiB of text
+and 1 MiB of binary data intact, with enforced Seatbelt attestation. The policy
+default was inherit, which verified the provider's explicit capture override.
+Native CLI regressions covered earlier policy deadlines, normal exit and handled
+SIGINT/SIGTERM, including detached descendants in all four stdio modes. Cleanup
+uses best-effort Seatbelt membership scans and private Darwin interfaces; it
+cannot run after the supervisor receives SIGKILL. Older macOS versions and
+installed releases still need native acceptance. These checks do not run a
+DeerFlow application or model task.
 
 Windows uses DeerFlow's existing PowerShell path escaping. Use PowerShell syntax
 for model commands. If selecting `cmd.exe`, quote virtual path arguments too:

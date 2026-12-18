@@ -135,9 +135,9 @@ class FinShieldSandbox(FinShieldFiles, Sandbox):
                 with tempfile.NamedTemporaryFile(dir=self.root, prefix=".finshield-", delete=False) as stream:
                     request_path = Path(stream.name)
                     stream.write(payload)
-                argv = [self.executable, "--json", "--policy", self.effective, "run", "--", self.python, "-I", "-c", worker, str(request_path), hashlib.sha256(payload).hexdigest()]
+                argv = [self.executable, "--json", "--policy", self.effective, "run", "--stdio", "capture", "--", self.python, "-I", "-c", worker, str(request_path), hashlib.sha256(payload).hexdigest()]
             else:
-                argv = [self.executable, "--json", "--work-dir", str(self.root), "run", "--yaml-path", self.effective, "--", self.python, "-I", "-c", worker]
+                argv = [self.executable, "--json", "--work-dir", str(self.root), "run", "--yaml-path", self.effective, "--stdio", "capture", "--", self.python, "-I", "-c", worker]
             completed = _run_cli(argv, input=payload if self._platform == "win32" else None, cwd=self.root, timeout=budget)
         finally:
             if request_path is not None:
