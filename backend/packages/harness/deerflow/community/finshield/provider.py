@@ -7,6 +7,7 @@ does not install FinShield, prepare permissions, or change Effective YAML.
 import base64
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -21,6 +22,7 @@ from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
 from deerflow.sandbox.sandbox_provider import SandboxProvider
 from deerflow.sandbox.search import GrepMatch
 
+_LINUX_WORKER = Path(__file__).with_name("linux_worker.py").read_text(encoding="utf-8")
 _MACOS_WORKER = Path(__file__).with_name("macos_worker.py").read_text(encoding="utf-8")
 _WORKER = Path(__file__).with_name("windows_worker.py").read_text(encoding="utf-8")
 _IDENTITY_PREFIX = re.compile(
@@ -45,21 +47,23 @@ class FinShieldSandbox(Sandbox):
         self._environment = dict(environment or {})
         self.last_attestation = None
         self._platform = sys.platform
-        if self._platform not in {"win32", "darwin"}:
-            raise RuntimeError("FinShield provider supports native Windows and macOS only")
+        if self._platform not in {"win32", "darwin", "linux"}:
+            raise RuntimeError("FinShield provider supports native Windows, macOS and Linux only")
 
     def _invoke(self, action, **arguments):
         request = {"action": action, "root": str(self.root), "shell": self.shell, **arguments}
+        if self._platform == "linux":
+            request["parent_mount_namespace"] = os.readlink("/proc/self/ns/mnt")
         payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
         request_path = None
         try:
-            if self._platform == "darwin":
-                # macOS capture stdio closes stdin. Authenticate a short-lived
+            if self._platform != "win32":
+                # POSIX capture stdio closes stdin. Authenticate a short-lived
                 # request file instead; content and secrets never enter argv.
                 with tempfile.NamedTemporaryFile(dir=self.root, prefix=".finshield-", delete=False) as stream:
                     request_path = Path(stream.name)
                     stream.write(payload)
-                argv = [self.executable, "--json", "--policy", self.effective, "run", "--", self.python, "-I", "-c", _MACOS_WORKER, str(request_path), hashlib.sha256(payload).hexdigest()]
+                argv = [self.executable, "--json", "--policy", self.effective, "run", "--", self.python, "-I", "-c", _MACOS_WORKER if self._platform == "darwin" else _LINUX_WORKER, str(request_path), hashlib.sha256(payload).hexdigest()]
             else:
                 argv = [self.executable, "--json", "--work-dir", str(self.root), "run", "--yaml-path", self.effective, "--", self.python, "-I", "-c", _WORKER]
             completed = subprocess.run(
@@ -90,6 +94,18 @@ class FinShieldSandbox(Sandbox):
             )
             if not valid:
                 raise RuntimeError("FinShield did not attest enforced macOS Seatbelt")
+        elif self._platform == "linux":
+            valid = (
+                attestation.get("backend") == "linux_bubblewrap"
+                and attestation.get("boundary_class") == "namespace_kernel"
+                and attestation.get("seccomp_mode") == "enforce"
+                and attestation.get("userns_mode") in {"on", "map"}
+                and attestation.get("degraded_execution") is False
+                and envelope.get("envelope", {}).get("fallback_used") is False
+                and envelope.get("envelope", {}).get("resolved_host_profile") == "linux-desktop-isolated"
+            )
+            if not valid:
+                raise RuntimeError("FinShield did not attest undegraded Linux bubblewrap")
         elif attestation.get("backend") != "windows_appcontainer" or attestation.get("degraded_execution") is not False:
             raise RuntimeError("FinShield did not attest an undegraded Windows AppContainer")
         self.last_attestation = attestation
@@ -98,6 +114,8 @@ class FinShieldSandbox(Sandbox):
         result = json.loads(inner["stdout"])
         if self._platform == "darwin" and result.get("seatbelt") is not True:
             raise RuntimeError("Worker is not confined by Seatbelt")
+        if self._platform == "linux" and result.get("linux") is not True:
+            raise RuntimeError("Worker is not confined by Linux bubblewrap")
         if self._platform == "win32" and result.get("appcontainer") is not True:
             raise RuntimeError("Worker token is not an AppContainer")
         if "error" in result:

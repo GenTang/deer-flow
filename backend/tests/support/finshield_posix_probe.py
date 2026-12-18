@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import threading
 import unittest
 import uuid
@@ -40,10 +41,10 @@ class ClientProbe(unittest.TestCase):
         requests = []
         script = (
             "from pathlib import Path\n"
-            "from deerflow.community.finshield.macos_worker import seatbelt_active\n"
-            "assert seatbelt_active(), 'requires Seatbelt'\n"
+            + ("from deerflow.community.finshield.macos_worker import seatbelt_active as confined\n" if sys.platform == "darwin" else "from deerflow.community.finshield.linux_worker import linux_confinement_active as confined\n")
+            + "assert confined(), 'requires native confinement'\n"
             f"Path('../outputs/client-proof.txt').write_text('{marker}', encoding='utf-8')\n"
-            "print('CHILD_SEATBELT_TRUE')\n"
+            "print('CHILD_NATIVE_CONFINED_TRUE')\n"
         )
         denied = Path(settings["python"]).parent / ("owned-denied-" + uuid.uuid4().hex)
         self.assertFalse(denied.exists())
@@ -128,14 +129,15 @@ class ClientProbe(unittest.TestCase):
             tool_results = [event.data for event in events if event.type == "messages-tuple" and event.data.get("type") == "tool"]
             self.assertEqual([result["name"] for result in tool_results], [name for name, _ in calls])
             self.assertEqual(tool_results[0]["content"], "OK")
-            self.assertIn("CHILD_SEATBELT_TRUE", tool_results[1]["content"])
+            self.assertIn("CHILD_NATIVE_CONFINED_TRUE", tool_results[1]["content"])
             self.assertIn(marker, tool_results[2]["content"])
             self.assertTrue(any(marker in str(event.data.get("content", "")) for event in events if event.type == "messages-tuple" and event.data.get("type") == "ai"))
             self.assertIn("timed out", tool_results[3]["content"])
             self.assertIn("124", tool_results[3]["content"])
             pid = int(re.search(r"FINSHIELD_TIMEOUT_PID=(\d+)", tool_results[3]["content"])[1])
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
+            if sys.platform == "darwin":
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
             self.assertIn("PermissionError", tool_results[4]["content"])
             self.assertFalse(denied.exists())
             self.assertEqual(len(requests), len(calls) + 1)
@@ -143,8 +145,12 @@ class ClientProbe(unittest.TestCase):
             self.assertIsInstance(provider, FinShieldSandboxProvider)
             sandbox = provider.get(provider.acquire(thread_id, user_id="owned-user"))
             self.assertEqual((sandbox.root / "outputs/client-proof.txt").read_text(encoding="utf-8"), marker)
-            self.assertEqual(sandbox.last_attestation["backend"], "macos_seatbelt_sandbox_exec")
-            self.assertEqual(sandbox.last_attestation["seatbelt_mode"], "enforce")
+            self.assertEqual(sandbox.last_attestation["backend"], "macos_seatbelt_sandbox_exec" if sys.platform == "darwin" else "linux_bubblewrap")
+            if sys.platform == "darwin":
+                self.assertEqual(sandbox.last_attestation["seatbelt_mode"], "enforce")
+            else:
+                self.assertIs(sandbox.last_attestation["degraded_execution"], False)
+                self.assertIs(sandbox.last_attestation["cgroup_cleanup_succeeded"], True)
         finally:
             shutdown_sandbox_provider()
             server.shutdown()

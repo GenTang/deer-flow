@@ -89,9 +89,9 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(invoke.call_args.kwargs["env"], {"DEERFLOW_USER_ID": "alice; one"})
             self.assertEqual(invoke.call_args.kwargs["unset_env"], ["DEERFLOW_CHANNEL_USER_ID"])
 
-    def test_linux_execution_is_explicitly_unsupported(self):
-        with patch("deerflow.community.finshield.provider.sys.platform", "linux"):
-            with self.assertRaisesRegex(RuntimeError, "Windows and macOS"):
+    def test_unsupported_host_is_explicitly_rejected(self):
+        with patch("deerflow.community.finshield.provider.sys.platform", "freebsd"):
+            with self.assertRaisesRegex(RuntimeError, "Windows, macOS and Linux"):
                 FinShieldSandbox("test", "workspace", **{k: v for k, v in self.settings("workspace").items() if k != "workspace_root"})
 
     def test_macos_transport_and_attestation(self):
@@ -119,6 +119,27 @@ class ProviderTests(unittest.TestCase):
                     attestation[key] = value
                     with self.assertRaisesRegex(RuntimeError, "Seatbelt"):
                         sandbox.execute_command("echo ok", env={"TOKEN": "owned-secret"})
+                    attestation[key] = original
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_linux_transport_and_attestation(self):
+        with tempfile.TemporaryDirectory() as root, patch("deerflow.community.finshield.provider.sys.platform", "linux"), patch("deerflow.community.finshield.provider.os.readlink", return_value="mnt:[1]"):
+            sandbox = FinShieldSandbox("test", root, **{k: v for k, v in self.settings(root).items() if k != "workspace_root"})
+            attestation = dict(backend="linux_bubblewrap", boundary_class="namespace_kernel", degraded_execution=False, seccomp_mode="enforce", userns_mode="on")
+            envelope = dict(fallback_used=False, resolved_host_profile="linux-desktop-isolated", inner=dict(attestation=attestation, exit_code=0, stdout=json.dumps(dict(linux=True, result="ok", exit_code=0))))
+
+            def run(argv, **kwargs):
+                payload = json.loads(Path(argv[-2]).read_bytes())
+                self.assertEqual(payload["parent_mount_namespace"], "mnt:[1]")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"envelope": envelope}).encode(), b"")
+
+            with patch("deerflow.community.finshield.provider.subprocess.run", side_effect=run):
+                self.assertEqual(sandbox.execute_command("echo ok"), "ok")
+                for key, value in (("backend", "host"), ("degraded_execution", True), ("boundary_class", "policy_only"), ("seccomp_mode", "off"), ("userns_mode", "disabled")):
+                    original = attestation[key]
+                    attestation[key] = value
+                    with self.assertRaisesRegex(RuntimeError, "bubblewrap"):
+                        sandbox.execute_command("echo ok")
                     attestation[key] = original
             self.assertEqual(list(Path(root).iterdir()), [])
 

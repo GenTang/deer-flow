@@ -2,7 +2,8 @@
 
 This development branch adds a native FinShield execution provider to DeerFlow.
 The Windows implementation runs command and file operations through an installed
-FinShield CLI in AppContainer. macOS uses native Seatbelt; Linux is pending.
+FinShield CLI in AppContainer. macOS uses native Seatbelt. The Linux bubblewrap path is implemented, but native
+acceptance is blocked by the published CLI/bubblewrap compatibility issue.
 See [native configuration and acceptance](../../../../../docs/FINSHIELD_SANDBOX.md).
 
 The implementation lives in `deerflow-harness`; no separate adapter package or

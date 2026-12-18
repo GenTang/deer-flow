@@ -23,7 +23,7 @@ def test_finshield_macos_native_tools_and_client(tmp_path):
     # An isolated driver keeps the real client and its default middleware free
     # of conftest's executor mock, and its process-global registries out of other tests.
     completed = subprocess.run(
-        [os.environ["FINSHIELD_DEERFLOW_PYTHON"], str(Path(__file__).parent / "support" / "finshield_macos_probe.py")],
+        [os.environ["FINSHIELD_DEERFLOW_PYTHON"], str(Path(__file__).parent / "support" / "finshield_posix_probe.py")],
         cwd=tmp_path,
         env=build_sandbox_env(),
         capture_output=True,

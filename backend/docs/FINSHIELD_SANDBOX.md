@@ -1,7 +1,9 @@
 # Native FinShield sandbox
 
 The community provider `deerflow.community.finshield:FinShieldSandboxProvider`
-supports Windows AppContainer and macOS Seatbelt. Linux execution is rejected.
+supports Windows AppContainer and macOS Seatbelt. A Linux bubblewrap path is
+implemented; its native acceptance is blocked by the CLI compatibility issue
+described below.
 The provider uses the installed CLI and never installs software, changes licensing,
 prepares permissions, or enables fallback execution.
 
@@ -78,5 +80,56 @@ Policy permissions determine kernel isolation. Separate user/thread directories
 provide path partitioning, not kernel isolation from other thread directories
 covered by the same policy. Workspaces survive release and shutdown. Skills
 projection, upload/output synchronization and cancellation integration remain
-pending, as does Linux support. Windows native acceptance must run on Windows;
+pending. Additional Linux distributions remain unverified. Windows native acceptance must run on Windows;
 the portable contract suite verifies its protocol on other hosts.
+
+## Linux configuration and functional check
+
+Linux uses the same five configuration fields. Set `effective` to a Linux
+local-wrapper policy resolving to `linux-desktop-isolated`, with fallback disabled,
+user namespaces enabled and seccomp enforced. Set `shell` to `/bin/bash` and
+`python` to the installed protected Linux environment. The provider rejects
+non-bubblewrap execution, policy-only boundaries and degraded attestations.
+The Linux worker independently checks that its mount namespace differs from the
+launcher's, effective capabilities are empty, `no_new_privs` is active and seccomp
+filtering is enabled. File and command implementations are shared with macOS.
+
+With the same opt-in environment variables, run:
+
+```bash
+DEER_FLOW_RUN_LIVE_TESTS=1 FINSHIELD_DEERFLOW_READY=1 \
+  uv run --no-sync --project backend python -m pytest backend/tests/test_finshield_linux_live.py -q -s
+```
+
+The macOS and Linux live tests share a fixed-response DeerFlowClient driver.
+Docker is a Linux test host, not a substitute for FinShield's internal isolation.
+Nested bubblewrap requires the test container to permit namespace creation and
+mount operations. The functional fixture uses `--cap-add SYS_ADMIN`,
+`--security-opt seccomp=unconfined` and `--security-opt systempaths=unconfined` on
+the outer test container, with only read-only source and CLI mounts. FinShield's
+payload still must attest namespace isolation, enforced seccomp and no degraded
+execution, and the worker requires an empty effective capability set. These
+Docker options belong to the isolated test fixture, not DeerFlow configuration.
+
+For CLI releases whose Linux hardening is configured through host environment,
+start DeerFlow with `FINSAFE_BWRAP_USERNS=on`,
+`FINSAFE_BWRAP_SECCOMP=enforce`, and `FINSAFE_BWRAP_SECCOMP_PROFILE` pointing to
+an installed protected FinShield seccomp profile. These are launcher settings,
+not per-command `sandbox.environment` values. The worker rejects missing
+hardening even if an older CLI labels that launch undegraded. Linux also needs
+a delegated writable cgroup v2 subtree and the installed helper/supervisor.
+The Docker fixture delegates only its own private cgroup namespace to its test
+user; no host authorization or license is changed.
+
+### Current Linux acceptance blocker
+
+The Linux archive published under FinShield release v0.12.7 contains a CLI that
+reports 0.12.6. With `FINSAFE_BWRAP_SECCOMP=enforce`, it emits
+`--keep-fd N --seccomp N`; Debian bubblewrap 0.12.0 rejects `--keep-fd` before
+launching the worker. The archive also needs a separately installed seccomp
+profile. Native DeerFlowClient acceptance therefore remains **unpassed** with
+this published installation. The provider rejects the launch and keeps the
+namespace/seccomp requirements; it does not turn hardening off to pass a test.
+Use a corrected FinShield installation and rerun the Linux live test before
+advertising this Linux path as supported. The default CLI mode with seccomp off
+is deliberately rejected by this provider.
