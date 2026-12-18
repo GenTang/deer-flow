@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath
 
 from deerflow.utils.atomic_write import publish_bytes_atomically
+from deerflow.utils.host_paths import extended_length_path
 
 
 class FinShieldFiles:
@@ -18,7 +19,7 @@ class FinShieldFiles:
         if self._script_state is None:
             return None
         key = os.path.normcase(str(PurePosixPath(path)))
-        return self._script_state / hashlib.sha256(key.encode()).hexdigest()
+        return extended_length_path(self._script_state) / hashlib.sha256(key.encode()).hexdigest()
 
     def _record_revision(self, path: str, stamp: str | None) -> None:
         marker = self._revision_path(path)
@@ -31,7 +32,7 @@ class FinShieldFiles:
             marker.unlink(missing_ok=True)
         else:
             marker.parent.mkdir(parents=True, exist_ok=True)
-            publish_bytes_atomically(marker, stamp.encode("ascii"))
+            publish_bytes_atomically(marker, stamp.encode("ascii"), temporary_prefix=".fs-")
 
     def _read_revision(self, path: str) -> str | None:
         marker = self._revision_path(path)

@@ -7,7 +7,7 @@ DeerFlow supports multiple sandbox execution modes:
 - **Docker Execution** (runs sandbox code in isolated Docker containers)
 - **Docker Execution with Kubernetes** (runs sandbox code in Kubernetes pods via provisioner service)
 - **Cloud Sandboxes** (serverless remote providers including [BytePlus veFaaS](../../backend/packages/harness/deerflow/community/vefaas_sandbox/README.md), E2B, OpenSandbox, boxd, and Tenki)
-- **FinShield native execution** ([development provider](../../backend/packages/harness/deerflow/community/finshield/README.md)): Windows AppContainer command and file tools through an installed FinShield CLI. The macOS and Linux adapters are pending.
+- **FinShield native execution** ([development provider](../../backend/packages/harness/deerflow/community/finshield/README.md)): native Windows AppContainer, macOS Seatbelt and Linux bubblewrap through an installed FinShield CLI. See the provider guide for runtime requirements and remaining native validation.
 
 When a provider returns a structured exit code, Bash tool status follows that
 code, including timeout failures. Providers that return plain text, including

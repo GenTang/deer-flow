@@ -22,10 +22,9 @@ from deerflow.sandbox.sandbox_provider import shutdown_sandbox_provider
 class ClientProbe(unittest.TestCase):
     def test_client_loads_provider_and_runs_native_task(self):
         settings = {key.lower(): os.environ["FINSHIELD_DEERFLOW_" + key] for key in ("EXECUTABLE", "EFFECTIVE", "PYTHON", "SHELL", "WORKSPACE_ROOT")}
-        root = Path(settings["workspace_root"]) / ("client-" + uuid.uuid4().hex)
+        root = Path(settings.pop("workspace_root")) / ("client-" + uuid.uuid4().hex)
         root.mkdir(parents=True)
         os.environ["DEER_FLOW_HOME"] = str(root / "deerflow-home")
-        settings["workspace_root"] = str(root / "workspaces")
         thread_id = root.name
 
         # Set the owned runtime home before importing DeerFlow's composition

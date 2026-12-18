@@ -859,17 +859,6 @@ def get_config() -> AppConfig:
         raise HTTPException(status_code=503, detail="Configuration not available") from exc
 
 
-def _thread_workspace_config(config: AppConfig) -> AppConfig | None:
-    """Keep the startup config for providers with storage that survives a restart."""
-    sandbox = getattr(config, "sandbox", None)
-    if getattr(sandbox, "thread_workspace", None) is not None or getattr(sandbox, "use", None) in (
-        "deerflow.community.finshield:FinShieldSandboxProvider",
-        "deerflow.community.finshield.provider:FinShieldSandboxProvider",
-    ):
-        return config
-    return None
-
-
 @asynccontextmanager
 async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGenerator[Callable[[], Awaitable[None]], None]:
     """Bootstrap and tear down all LangGraph runtime singletons.
@@ -972,7 +961,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         config = startup_config
         # Retained files may need cleanup before the first sandbox acquire.
         # Bind that cold path to the same configuration as the Gateway startup.
-        app.state.thread_workspace_config = _thread_workspace_config(config)
+        app.state.thread_workspace_config = config if getattr(getattr(config, "sandbox", None), "thread_workspace", None) is not None else None
         app.state.checkpoint_channel_mode = freeze_checkpoint_channel_mode(config.database.checkpoint_channel_mode)
         app.state.checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(config.database.checkpoint_delta.snapshot_frequency)
 

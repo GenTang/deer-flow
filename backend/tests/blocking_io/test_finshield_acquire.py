@@ -12,7 +12,7 @@ from deerflow.community.finshield.provider import FinShieldSandboxProvider
 
 
 def make_provider(root):
-    return FinShieldSandboxProvider(executable="finsafe.exe", effective="effective.yaml", python="python.exe", shell="cmd.exe", workspace_root=root)
+    return FinShieldSandboxProvider(executable="finsafe.exe", effective="effective.yaml", python="python.exe", shell="cmd.exe")
 
 
 @pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
@@ -52,7 +52,7 @@ async def test_finshield_acquire_async_runs_io_off_loop(tmp_path, monkeypatch, p
     monkeypatch.setattr("deerflow.community.finshield.provider._run_cli", run)
     provider = make_provider(tmp_path)
     sandbox_id = await provider.acquire_async("thread", user_id="user")
-    assert await asyncio.to_thread((tmp_path / sandbox_id).is_dir)
+    assert await asyncio.to_thread(provider.get(sandbox_id).root.is_dir)
     assert calls and all(thread != loop_thread for thread in calls)
     assert provider.get_scoped(sandbox_id, thread_id="thread", user_id="user") is not None
     provider.shutdown()
@@ -77,5 +77,5 @@ async def test_finshield_cold_load_on_event_loop(tmp_path, monkeypatch):
     monkeypatch.delitem(sys.modules, "deerflow.community.finshield.provider")
     monkeypatch.delattr(finshield, "provider")
     module = importlib.import_module("deerflow.community.finshield.provider")
-    provider = module.FinShieldSandboxProvider(executable="cli", effective="policy", python="python", shell="shell", workspace_root=tmp_path)
+    provider = module.FinShieldSandboxProvider(executable="cli", effective="policy", python="python", shell="shell")
     provider.shutdown()

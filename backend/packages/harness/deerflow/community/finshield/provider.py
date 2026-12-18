@@ -7,16 +7,15 @@ does not install FinShield, prepare permissions, or change Effective YAML.
 import base64
 import hashlib
 import json
-import logging
 import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 from functools import cache
 from pathlib import Path
 
@@ -30,10 +29,8 @@ from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
 from deerflow.sandbox.sandbox_provider import SandboxProvider
 from deerflow.sandbox.search import GrepMatch
 
-from .cleanup import delete_storage, delete_upload, retry_upload_deletions, validate_root
 from .files import FinShieldFiles
 
-logger = logging.getLogger(__name__)
 _DEFAULT_REQUEST_TIMEOUT = 30
 _WORKERS = {"linux": "linux_worker.py", "darwin": "macos_worker.py", "win32": "windows_worker.py"}
 _IDENTITY_PREFIX = re.compile(
@@ -121,7 +118,7 @@ class FinShieldSandbox(FinShieldFiles, Sandbox):
         if self._platform not in _WORKERS:
             raise RuntimeError("FinShield provider supports native Windows, macOS and Linux only")
 
-    def _invoke(self, action, *, deadline=None, **arguments):
+    def _invoke(self, action, **arguments):
         worker = _worker_source(self._platform)
         budget = self._request_timeout
         if action == "execute_command":
@@ -141,10 +138,6 @@ class FinShieldSandbox(FinShieldFiles, Sandbox):
                 argv = [self.executable, "--json", "--policy", self.effective, "run", "--", self.python, "-I", "-c", worker, str(request_path), hashlib.sha256(payload).hexdigest()]
             else:
                 argv = [self.executable, "--json", "--work-dir", str(self.root), "run", "--yaml-path", self.effective, "--", self.python, "-I", "-c", worker]
-            if deadline is not None:
-                budget = min(budget, deadline - time.monotonic())
-                if budget <= 0:
-                    raise TimeoutError("FinShield operation deadline expired")
             completed = _run_cli(argv, input=payload if self._platform == "win32" else None, cwd=self.root, timeout=budget)
         finally:
             if request_path is not None:
@@ -238,9 +231,10 @@ class FinShieldSandboxProvider(SandboxProvider):
     """Thread-scoped native workers using the operator's existing policy."""
 
     needs_upload_permission_adjustment = False
+    uses_thread_data_mounts = True
 
-    def __init__(self, *, executable=None, effective=None, python=None, shell=None, workspace_root=None, environment=None, request_timeout=None, bash_command_timeout=None):
-        values = dict(executable=executable, effective=effective, python=python, shell=shell, workspace_root=workspace_root)
+    def __init__(self, *, executable=None, effective=None, python=None, shell=None, environment=None, request_timeout=None, bash_command_timeout=None):
+        values = dict(executable=executable, effective=effective, python=python, shell=shell)
         if any(value is None for value in values.values()):
             settings = get_app_config().sandbox
             values = {key: value if value is not None else getattr(settings, key, None) for key, value in values.items()}
@@ -251,8 +245,7 @@ class FinShieldSandboxProvider(SandboxProvider):
             if bash_command_timeout is None:
                 bash_command_timeout = getattr(settings, "bash_command_timeout", None)
         if any(value is None for value in values.values()):
-            raise ValueError("FinShield needs executable, effective, python, shell and workspace_root")
-        self._root = Path(values.pop("workspace_root")).absolute()
+            raise ValueError("FinShield needs executable, effective, python and shell")
         _validate_extra_env(environment)
         self._settings = {
             **values,
@@ -282,14 +275,14 @@ class FinShieldSandboxProvider(SandboxProvider):
                 self._require_open()
                 if key in self._active:
                     return key
-            root = self._root / key
-            if not validate_root(root):
-                root.mkdir(parents=True, exist_ok=True)
-                validate_root(root)
+            root = get_paths().sandbox_user_data_dir(thread_id, user_id=user_id)
+            root.mkdir(parents=True, exist_ok=True)
+            info = root.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PermissionError("Expected a real FinShield workspace directory")
             sandbox = FinShieldSandbox(key, root, **self._settings)
             sandbox._script_state = get_paths().thread_dir(thread_id, user_id=user_id) / "finshield-scripts"
             sandbox._invoke("bootstrap")
-            retry_upload_deletions(sandbox, thread_id=thread_id, user_id=user_id)
             with self._lock:
                 self._require_open()
                 self._active[key] = (sandbox, thread_id, user_id)
@@ -308,46 +301,12 @@ class FinShieldSandboxProvider(SandboxProvider):
             entry = self._active.get(sandbox_id)
             return entry[0] if entry and entry[1:] == (thread_id, user_id) else None
 
-    def delete_thread_upload(self, thread_id, filename, *, user_id):
-        key = self._scope(thread_id, user_id)
-        with self._acquire_serializer.hold(key):
-            with self._lock:
-                self._require_open()
-            sandbox = self.get(key) or FinShieldSandbox(key, self._root / key, **self._settings)
-            try:
-                delete_upload(sandbox, filename, thread_id=thread_id, user_id=user_id)
-            except Exception:
-                # The next acquire must retry before any tool can reuse this copy.
-                with self._lock:
-                    self._active.pop(key, None)
-                raise
-
-    def delete_thread_storage(self, thread_id, *, user_id):
-        key = self._scope(thread_id, user_id)
-        with self._acquire_serializer.hold(key):
-            with self._lock:
-                self._require_open()
-                entry = self._active.pop(key, None)
-            delete_storage(entry[0] if entry else FinShieldSandbox(key, self._root / key, **self._settings))
-
     def release(self, sandbox_id):
-        from .sync import sync_outputs_to_host
-
         try:
             with self._acquire_serializer.hold(sandbox_id):
                 with self._lock:
-                    entry = self._active.get(sandbox_id)
-                if entry is None:
-                    return
-                sandbox, thread_id, user_id = entry
-                try:
-                    sync_outputs_to_host(sandbox, thread_id=thread_id, user_id=user_id)
-                except Exception:
-                    logger.warning("Failed to synchronize FinShield outputs for %s", sandbox_id, exc_info=True)
-                finally:
-                    # The workspace persists on disk. No native client needs parking.
-                    with self._lock:
-                        self._active.pop(sandbox_id, None)
+                    # Files already belong to DeerFlow's thread directory.
+                    self._active.pop(sandbox_id, None)
         except AcquireSerializerClosed:
             # A late lease release after shutdown has nothing left to retire.
             return

@@ -6,7 +6,6 @@ No installation, Prepare, UAC, credential access, or user policy changes.
 import hashlib
 import json
 import os
-import subprocess
 import threading
 import unittest
 import uuid
@@ -18,6 +17,12 @@ from deerflow.reflection import resolve_class
 from deerflow.sandbox.sandbox_provider import SandboxProvider, set_sandbox_provider, shutdown_sandbox_provider
 
 
+def shell_command(settings, args):
+    if Path(settings["shell"]).stem.lower() in {"powershell", "pwsh"}:
+        return "& " + " ".join("'" + value.replace("'", "''") + "'" for value in args)
+    return " ".join('"' + value + '"' for value in args)
+
+
 class NativeProbe(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -26,7 +31,7 @@ class NativeProbe(unittest.TestCase):
         cls.settings = settings
         cls.policy = Path(settings["effective"])
         cls.policy_before = hashlib.sha256(cls.policy.read_bytes()).hexdigest()
-        cls.root = Path(settings["workspace_root"])
+        cls.root = Path(settings.pop("workspace_root")) / ("native-" + uuid.uuid4().hex)
         os.environ["DEER_FLOW_HOME"] = str(cls.root / "gateway")
         set_app_config(AppConfig.model_validate({"sandbox": {"use": "deerflow.community.finshield:FinShieldSandboxProvider", **settings}}))
         provider_type = resolve_class("deerflow.community.finshield:FinShieldSandboxProvider", SandboxProvider)
@@ -44,12 +49,16 @@ class NativeProbe(unittest.TestCase):
     def test_01_native_command_and_token(self):
         code = "from deerflow.community.finshield.windows_worker import appcontainer_token; import json,os; print(json.dumps(dict(os=os.name,appcontainer=appcontainer_token())))"
         self.sandbox.write_file("/mnt/user-data/workspace/token_probe.py", code)
-        command = subprocess.list2cmdline([str(Path(self.settings["python"])), "/mnt/user-data/workspace/token_probe.py"])
+        command = shell_command(self.settings, [str(Path(self.settings["python"])), "/mnt/user-data/workspace/token_probe.py"])
         result = self.sandbox.execute_command(command)
         self.assertEqual(result.exit_code, 0, result)
         self.assertIn('"appcontainer": true', result)
         self.assertIn('"os": "nt"', result)
         self.assertEqual(self.sandbox.last_attestation["backend"], "windows_appcontainer")
+        if Path(self.settings["shell"]).stem.lower() in {"powershell", "pwsh"}:
+            result = self.sandbox.execute_command("Set-Content -LiteralPath /mnt/user-data/outputs/command-path.txt -Value NATIVE_PATH_WITH_SPACES -Encoding utf8")
+            self.assertEqual(result.exit_code, 0, result)
+            self.assertIn("NATIVE_PATH_WITH_SPACES", self.sandbox.read_file("/mnt/user-data/outputs/command-path.txt"))
 
     def test_02_text_binary_and_download_bound(self):
         self.sandbox.write_file("/mnt/user-data/outputs/report.txt", "集成成功\n")
@@ -80,10 +89,10 @@ class NativeProbe(unittest.TestCase):
     def test_05_existing_readonly_policy_blocks_payload_write(self):
         # The selected policy already protects the FinShield development tree.
         # Attempt only a unique owned file; never touch an existing product file.
-        target = Path(self.settings["python"]).parents[2] / "owned-denied-probe.txt"
+        target = Path(self.settings["python"]).parents[2] / ("owned-denied-" + uuid.uuid4().hex)
         self.assertFalse(target.exists())
         self.sandbox.write_file("/mnt/user-data/workspace/denial_probe.py", "from pathlib import Path\nPath(" + repr(str(target)) + ").write_text('must be denied')\n")
-        command = subprocess.list2cmdline([str(Path(self.settings["python"])), "/mnt/user-data/workspace/denial_probe.py"])
+        command = shell_command(self.settings, [str(Path(self.settings["python"])), "/mnt/user-data/workspace/denial_probe.py"])
         result = self.sandbox.execute_command(command)
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("PermissionError", result)
@@ -166,10 +175,9 @@ class NativeProbe(unittest.TestCase):
 class ClientProbe(unittest.TestCase):
     def test_client_loads_provider_and_runs_native_task(self):
         settings = {key.lower(): os.environ["FINSHIELD_DEERFLOW_" + key] for key in ("EXECUTABLE", "EFFECTIVE", "PYTHON", "SHELL", "WORKSPACE_ROOT")}
-        root = Path(settings["workspace_root"]) / ("client-" + uuid.uuid4().hex)
+        root = Path(settings.pop("workspace_root")) / ("client-" + uuid.uuid4().hex)
         root.mkdir(parents=True)
         os.environ["DEER_FLOW_HOME"] = str(root / "deerflow-home")
-        settings["workspace_root"] = str(root / "workspaces")
         thread_id = root.name
 
         # Set the owned runtime home before importing DeerFlow's composition
@@ -193,7 +201,7 @@ class ClientProbe(unittest.TestCase):
         )
         calls = [
             ("write_file", {"path": "/mnt/user-data/workspace/client_probe.py", "content": script}),
-            ("bash", {"command": subprocess.list2cmdline([str(Path(settings["python"])), "/mnt/user-data/workspace/client_probe.py"])}),
+            ("bash", {"command": shell_command(settings, [str(Path(settings["python"])), "/mnt/user-data/workspace/client_probe.py"])}),
             ("read_file", {"path": "/mnt/user-data/outputs/client-proof.txt"}),
         ]
 

@@ -28,7 +28,7 @@ class ProviderTests(unittest.TestCase):
         self.addCleanup(platform.stop)
 
     def settings(self, root):
-        return dict(executable="finsafe.exe", effective="effective.yaml", python=sys.executable, shell="cmd.exe", workspace_root=root)
+        return dict(executable="finsafe.exe", effective="effective.yaml", python=sys.executable, shell="cmd.exe")
 
     def test_framework_can_load_provider(self):
         from deerflow.reflection import resolve_class
@@ -68,14 +68,14 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(invoke.call_args.kwargs["env"], {"BASE": "request", "CONFIG_TOKEN": "owned-fixture"})
 
     def test_unconfined_result_is_rejected(self):
-        sandbox = FinShieldSandbox("test", Path("workspace"), **{k: v for k, v in self.settings("workspace").items() if k != "workspace_root"})
+        sandbox = FinShieldSandbox("test", Path("workspace"), **self.settings("workspace"))
         unprotected = {"envelope": {"inner": {"exit_code": 0, "stdout": "{}", "attestation": {"backend": "host"}}}}
         with patch("deerflow.community.finshield.provider._run_cli", return_value=subprocess.CompletedProcess([], 0, json.dumps(unprotected).encode(), b"")):
             with self.assertRaisesRegex(RuntimeError, "AppContainer"):
                 sandbox.read_file("/mnt/user-data/workspace/input.txt")
 
     def test_request_secrets_use_stdin(self):
-        sandbox = FinShieldSandbox("test", Path("workspace"), **{k: v for k, v in self.settings("workspace").items() if k != "workspace_root"})
+        sandbox = FinShieldSandbox("test", Path("workspace"), **self.settings("workspace"))
         result = {"envelope": {"inner": {"exit_code": 0, "stdout": json.dumps({"appcontainer": True, "result": "ok", "exit_code": 0}), "attestation": {"backend": "windows_appcontainer", "degraded_execution": False}}}}
         with patch("deerflow.community.finshield.provider._run_cli", return_value=subprocess.CompletedProcess([], 0, json.dumps(result).encode(), b"")) as run:
             self.assertEqual(sandbox.execute_command("echo ok", env={"DEMO_TOKEN": "owned-secret"}), "ok")
@@ -83,13 +83,13 @@ class ProviderTests(unittest.TestCase):
             self.assertIn(b"owned-secret", run.call_args.kwargs["input"])
 
     def test_download_limit_is_forwarded(self):
-        sandbox = FinShieldSandbox("test", Path("workspace"), **{k: v for k, v in self.settings("workspace").items() if k != "workspace_root"})
+        sandbox = FinShieldSandbox("test", Path("workspace"), **self.settings("workspace"))
         with patch.object(sandbox, "_invoke", return_value={"result": "YWJj"}) as invoke:
             self.assertEqual(sandbox.download_file("/mnt/user-data/outputs/a.bin", max_bytes=3), b"abc")
             self.assertEqual(invoke.call_args.kwargs["max_bytes"], 3)
 
     def test_framework_identity_prefix_becomes_environment(self):
-        sandbox = FinShieldSandbox("test", Path("workspace"), **{k: v for k, v in self.settings("workspace").items() if k != "workspace_root"})
+        sandbox = FinShieldSandbox("test", Path("workspace"), **self.settings("workspace"))
         with patch.object(sandbox, "_invoke", return_value={"result": "ok", "exit_code": 0}) as invoke:
             sandbox.execute_command("export DEERFLOW_USER_ID='alice; one'; unset DEERFLOW_CHANNEL_USER_ID; cd /mnt/user-data/workspace; echo ok")
             self.assertEqual(invoke.call_args.kwargs["command"], "echo ok")
@@ -99,11 +99,11 @@ class ProviderTests(unittest.TestCase):
     def test_unsupported_host_is_explicitly_rejected(self):
         with patch("deerflow.community.finshield.provider.sys.platform", "freebsd"):
             with self.assertRaisesRegex(RuntimeError, "Windows, macOS and Linux"):
-                FinShieldSandbox("test", "workspace", **{k: v for k, v in self.settings("workspace").items() if k != "workspace_root"})
+                FinShieldSandbox("test", "workspace", **self.settings("workspace"))
 
     def test_macos_transport_and_attestation(self):
         with tempfile.TemporaryDirectory() as root, patch("deerflow.community.finshield.provider.sys.platform", "darwin"):
-            sandbox = FinShieldSandbox("test", root, **{k: v for k, v in self.settings(root).items() if k != "workspace_root"})
+            sandbox = FinShieldSandbox("test", root, **self.settings(root))
             attestation = dict(backend="macos_seatbelt_sandbox_exec", seatbelt_mode="enforce", sandbox_status="sandbox_exec_launched", degraded_execution=False, seatbelt_profile_digest="sha256:" + "a" * 64)
 
             def run(argv, **kwargs):
@@ -131,7 +131,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_linux_transport_and_attestation(self):
         with tempfile.TemporaryDirectory() as root, patch("deerflow.community.finshield.provider.sys.platform", "linux"), patch("deerflow.community.finshield.provider.os.readlink", return_value="mnt:[1]"):
-            sandbox = FinShieldSandbox("test", root, **{k: v for k, v in self.settings(root).items() if k != "workspace_root"})
+            sandbox = FinShieldSandbox("test", root, **self.settings(root))
             attestation = dict(backend="linux_bubblewrap", boundary_class="namespace_kernel", degraded_execution=False, seccomp_mode="enforce", userns_mode="on")
             envelope = dict(fallback_used=False, resolved_host_profile="linux-desktop-isolated", inner=dict(attestation=attestation, exit_code=0, stdout=json.dumps(dict(linux=True, result="ok", exit_code=0))))
 
@@ -210,14 +210,14 @@ def finshield_provider(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(argv, 0, json.dumps({"envelope": envelope}).encode(), b"")
 
     monkeypatch.setattr(provider, "_run_cli", run)
-    instance = FinShieldSandboxProvider(executable="finsafe", effective="policy.yaml", python=sys.executable, shell="unused", workspace_root=tmp_path / "sandbox")
+    instance = FinShieldSandboxProvider(executable="finsafe", effective="policy.yaml", python=sys.executable, shell="unused")
     try:
         yield instance
     finally:
         instance.shutdown()
 
 
-def test_finshield_upload_delete_survives_restart_and_only_affects_owner(finshield_provider, tmp_path, monkeypatch):
+def test_finshield_upload_delete_survives_restart_and_only_affects_owner(finshield_provider, monkeypatch):
     from app.gateway.routers import uploads
 
     provider = finshield_provider
@@ -228,100 +228,71 @@ def test_finshield_upload_delete_survives_restart_and_only_affects_owner(finshie
     alice = provider.get(provider.acquire("thread", user_id="alice"))
     source = uploads.ensure_uploads_dir("thread", user_id="alice") / "样本.csv"
     source.write_bytes(b"alice")
-    uploads._sync_upload_to_sandbox(alice, source, path)
     assert alice.download_file(path) == b"alice"
-    assert uploads._delete_uploaded_file_for_thread("thread", source.name, "alice")["success"]
-    assert not source.exists()
-    assert bob.download_file(path) == b"bob"
-    with pytest.raises(FileNotFoundError):
-        alice.download_file(path)
-    alice.update_file(path, b"new")
     provider.shutdown()
-    restarted = FinShieldSandboxProvider(executable="finsafe", effective="policy.yaml", python=sys.executable, shell="unused", workspace_root=tmp_path / "sandbox")
+    restarted = FinShieldSandboxProvider(executable="finsafe", effective="policy.yaml", python=sys.executable, shell="unused")
     try:
-        restarted.delete_thread_upload("thread", "样本.csv", user_id="alice")
-        restarted.delete_thread_upload("thread", "样本.csv", user_id="alice")
+        monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: restarted)
+        with patch.object(FinShieldSandbox, "_invoke", side_effect=AssertionError("deletion must not launch a worker")):
+            assert uploads._delete_uploaded_file_for_thread("thread", source.name, "alice")["success"]
         sandbox = restarted.get(restarted.acquire("thread", user_id="alice"))
         with pytest.raises(FileNotFoundError):
             sandbox.download_file(path)
+        assert bob.download_file(path) == b"bob"
+        source.write_bytes(b"replacement")
+        assert sandbox.download_file(path) == b"replacement"
     finally:
         restarted.shutdown()
 
 
-def test_finshield_upload_delete_retries_failures_and_preserves_replacement(finshield_provider, monkeypatch):
+def test_finshield_uses_gateway_storage_without_copying_outputs(finshield_provider):
     from deerflow.config.paths import get_paths
 
     provider = finshield_provider
-    sandbox = provider.get(provider.acquire("thread", user_id="alice"))
-    uploads = get_paths().sandbox_uploads_dir("thread", user_id="alice")
-    uploads.mkdir(parents=True, exist_ok=True)
-    for name in ("old.txt", "replaced.txt"):
-        sandbox.update_file("/mnt/user-data/uploads/" + name, b"original")
-    original = FinShieldSandbox._invoke
-
-    def fail_delete(self, action, **kwargs):
-        if action == "delete_upload":
-            raise RuntimeError("worker unavailable")
-        return original(self, action, **kwargs)
-
-    with monkeypatch.context() as m:
-        m.setattr(FinShieldSandbox, "_invoke", fail_delete)
-        for name in ("old.txt", "replaced.txt"):
-            with pytest.raises(RuntimeError, match="worker unavailable"):
-                provider.delete_thread_upload("thread", name, user_id="alice")
-        assert provider.get(sandbox.id) is None
-        with pytest.raises(RuntimeError, match="worker unavailable"):
-            provider.acquire("thread", user_id="alice")
-    (uploads / "replaced.txt").write_bytes(b"replacement")
-    sandbox.update_file("/mnt/user-data/uploads/replaced.txt", b"replacement")
-    restored = provider.get(provider.acquire("thread", user_id="alice"))
-    assert restored.download_file("/mnt/user-data/uploads/replaced.txt") == b"replacement"
-    with pytest.raises(FileNotFoundError):
-        restored.download_file("/mnt/user-data/uploads/old.txt")
+    sandbox = provider.get(provider.acquire("shared-thread", user_id="alice"))
+    paths = get_paths()
+    assert provider.uses_thread_data_mounts
+    assert sandbox.root == paths.sandbox_user_data_dir("shared-thread", user_id="alice")
+    uploads = paths.sandbox_uploads_dir("shared-thread", user_id="alice")
+    (uploads / "input.txt").write_bytes(b"gateway upload")
+    assert sandbox.download_file("/mnt/user-data/uploads/input.txt") == b"gateway upload"
+    sandbox.update_file("/mnt/user-data/outputs/report.txt", b"ready before release")
+    output = paths.sandbox_outputs_dir("shared-thread", user_id="alice") / "report.txt"
+    assert output.read_bytes() == b"ready before release"
+    with patch.object(sandbox, "_invoke", side_effect=AssertionError("release must not launch a worker")):
+        provider.release(sandbox.id)
+    assert output.read_bytes() == b"ready before release"
 
 
-def test_finshield_thread_delete_removes_all_files_with_or_without_active_sandbox(finshield_provider):
-    provider = finshield_provider
-    bob = provider.get(provider.acquire("thread", user_id="bob"))
-    bob.update_file("/mnt/user-data/uploads/data.bin", b"keep")
-    for active in (True, False):
-        sandbox = provider.get(provider.acquire("thread", user_id="alice"))
-        for directory in ("workspace", "uploads", "outputs"):
-            sandbox.update_file(f"/mnt/user-data/{directory}/data.bin", b"delete")
-        (sandbox.root / ".scratch").write_bytes(b"delete")
-        if not active:
-            provider.release(sandbox.id)
-        provider.delete_thread_storage("thread", user_id="alice")
-        assert not sandbox.root.exists()
-        assert provider.get(sandbox.id) is None
-        provider.delete_thread_storage("thread", user_id="alice")
-        assert not sandbox.root.exists()
-        assert bob.download_file("/mnt/user-data/uploads/data.bin") == b"keep"
-
-
-def test_finshield_cleanup_rejects_invalid_filename_and_linked_uploads(finshield_provider, tmp_path):
+def test_shared_storage_rejects_file_tools_following_links(finshield_provider, tmp_path):
     from support.symlinks import symlink_or_skip
 
-    provider = finshield_provider
-    sandbox = provider.get(provider.acquire("thread", user_id="alice"))
-    for filename in ("", ".", "..", "../data", "sub/data", "sub\\data", "C:data"):
-        with pytest.raises(ValueError):
-            provider.delete_thread_upload("thread", filename, user_id="alice")
-    directory = sandbox.root / "uploads"
-    directory.rmdir()
+    sandbox = finshield_provider.get(finshield_provider.acquire("thread", user_id="alice"))
     outside = tmp_path / "outside"
     outside.mkdir()
     marker = outside / "keep.txt"
     marker.write_bytes(b"preserve")
-    symlink_or_skip(directory, outside, target_is_directory=True)
+    symlink_or_skip(sandbox.root / "outputs" / "redirect", outside, target_is_directory=True)
     with pytest.raises(PermissionError):
-        provider.delete_thread_upload("thread", marker.name, user_id="alice")
-    provider.delete_thread_storage("thread", user_id="alice")
+        sandbox.write_file("/mnt/user-data/outputs/redirect/keep.txt", "changed")
     assert marker.read_bytes() == b"preserve"
-    symlink_or_skip(sandbox.root, outside, target_is_directory=True)
-    with pytest.raises(PermissionError):
-        provider.delete_thread_storage("thread", user_id="alice")
-    assert marker.read_bytes() == b"preserve"
+
+
+def test_script_artifact_download_uses_deerflow_stored_bytes(finshield_provider):
+    from app.gateway.path_utils import resolve_thread_virtual_path
+
+    provider = finshield_provider
+    sandbox = provider.get(provider.acquire("thread", user_id="alice"))
+    path = "/mnt/user-data/outputs/report.py"
+    content = "print('/mnt/user-data/outputs/report.csv')\n"
+    sandbox.write_file(path, content)
+    assert sandbox.read_file(path) == content
+    stored = sandbox.download_file(path)
+    assert stored != content.encode("utf-8")
+    provider.release(sandbox.id)
+    # Use the same owner-scoped path resolution as the artifact endpoint.
+    artifact = resolve_thread_virtual_path("thread", path, user_id="alice")
+    assert artifact.read_bytes() == stored
 
 
 def test_script_round_trip_across_workers_and_reacquire(finshield_provider):
@@ -355,23 +326,6 @@ def test_script_revision_invalidated_after_external_replacement(finshield_provid
     with pytest.raises(FileNotFoundError) as exc:
         sandbox.read_file(script)
     assert str(sandbox.root) not in str(exc.value)
-
-
-def test_output_release_mirrors_to_owner(finshield_provider):
-    from deerflow.config.paths import get_paths
-
-    provider = finshield_provider
-    sandbox = provider.get(provider.acquire("thread", user_id="alice"))
-    sandbox.update_file("/mnt/user-data/outputs/reports/示例.bin", b"\x00\xff")
-    script = "print('/mnt/user-data/outputs/report.csv')"
-    sandbox.write_file("/mnt/user-data/outputs/report.py", script)
-    sandbox.write_file("/mnt/user-data/workspace/hidden.txt", "private")
-    provider.release(sandbox.id)
-    outputs = get_paths().sandbox_outputs_dir("thread", user_id="alice")
-    assert (outputs / "reports" / "示例.bin").read_bytes() == b"\x00\xff"
-    assert (outputs / "report.py").read_text(encoding="utf-8") == script
-    assert not (outputs / "hidden.txt").exists()
-    assert not get_paths().sandbox_outputs_dir("thread", user_id="bob").exists()
 
 
 def test_acquire_serializes_bootstrap_and_release_evicts_client(finshield_provider):
@@ -443,7 +397,7 @@ def test_shutdown_during_acquire_prevents_late_publication(finshield_provider):
 def test_cli_deadline_and_posix_request_cleanup(tmp_path, monkeypatch):
     from deerflow.community.finshield import provider
 
-    settings = SimpleNamespace(executable="cli", effective="policy", python=sys.executable, shell="bash", workspace_root=tmp_path, environment={}, request_timeout=3, bash_command_timeout=17)
+    settings = SimpleNamespace(executable="cli", effective="policy", python=sys.executable, shell="bash", environment={}, request_timeout=3, bash_command_timeout=17)
     monkeypatch.setattr(provider.sys, "platform", "darwin")
     monkeypatch.setattr(provider, "get_app_config", lambda: SimpleNamespace(sandbox=settings))
     instance = FinShieldSandboxProvider()
@@ -481,50 +435,37 @@ def test_cli_timeout_reaps_unresponsive_launcher(tmp_path, payload, monkeypatch)
 @pytest.mark.parametrize("seconds", [0, -1, float("nan"), float("inf"), True, "1"])
 def test_cli_timeout_requires_positive_finite_seconds(tmp_path, seconds):
     with pytest.raises(ValueError):
-        FinShieldSandboxProvider(executable="cli", effective="policy", python=sys.executable, shell="shell", workspace_root=tmp_path, request_timeout=seconds)
+        FinShieldSandboxProvider(executable="cli", effective="policy", python=sys.executable, shell="shell", request_timeout=seconds)
 
 
-def test_output_release_skips_links_and_keeps_regular_files(finshield_provider, tmp_path):
-    from support.symlinks import symlink_or_skip
+def test_hardlinked_output_does_not_block_other_artifacts(finshield_provider):
+    import os
 
     from deerflow.config.paths import get_paths
 
     provider = finshield_provider
     sandbox = provider.get(provider.acquire("thread", user_id="alice"))
-    outputs = get_paths().sandbox_outputs_dir("thread", user_id="alice")
-    outputs.mkdir(parents=True, exist_ok=True)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    outside_file = outside / "exists.txt"
-    outside_file.write_bytes(b"keep")
-    symlink_or_skip(outputs / "redirect", outside, target_is_directory=True)
-    symlink_or_skip(sandbox.root / "outputs" / "linked.txt", outside_file)
-    symlink_or_skip(sandbox.root / "outputs" / "directory", outside, target_is_directory=True)
-    sandbox.write_file("/mnt/user-data/outputs/redirect/exists.txt", "changed")
-    sandbox.write_file("/mnt/user-data/outputs/regular.txt", "ok")
+    sandbox.update_file("/mnt/user-data/outputs/first.txt", b"linked")
+    os.link(sandbox.root / "outputs/first.txt", sandbox.root / "outputs/alias.txt")
+    sandbox.update_file("/mnt/user-data/outputs/report.txt", b"complete")
     provider.release(sandbox.id)
-    assert (outputs / "regular.txt").read_bytes() == b"ok"
-    assert not (outputs / "linked.txt").exists()
-    assert not (outputs / "directory").exists()
-    assert outside_file.read_bytes() == b"keep"
+    output = get_paths().sandbox_outputs_dir("thread", user_id="alice")
+    assert (output / "report.txt").read_bytes() == b"complete"
+    assert not get_paths().sandbox_outputs_dir("thread", user_id="bob").exists()
 
 
-@pytest.mark.parametrize("budget", ["_MAX_SYNC_LISTING_BYTES", "_MAX_SYNC_TOTAL_BYTES"])
-def test_output_budget_preserves_previous_complete_copy(finshield_provider, monkeypatch, budget):
-    from deerflow.community.output_sync import OutputSynchronizer
-    from deerflow.config.paths import get_paths
-
-    provider = finshield_provider
-    sandbox = provider.get(provider.acquire("thread", user_id="alice"))
-    outputs = get_paths().sandbox_outputs_dir("thread", user_id="alice")
-    outputs.mkdir(parents=True, exist_ok=True)
-    (outputs / "file.txt").write_bytes(b"old")
-    sandbox.write_file("/mnt/user-data/outputs/file.txt", "replacement")
-    monkeypatch.setattr(OutputSynchronizer, budget, 2)
-    provider.release(sandbox.id)
-    assert (outputs / "file.txt").read_bytes() == b"old"
-    assert not list(outputs.glob(".finshield-sync-*"))
-    assert provider.get(sandbox.id) is None
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows non-extended path regression")
+def test_script_revision_uses_existing_short_atomic_write_prefix(tmp_path):
+    sandbox = FinShieldSandbox("test", tmp_path, executable="cli", effective="policy", python=sys.executable, shell="cmd.exe")
+    # The destination fits MAX_PATH; the atomic helper's default temporary
+    # filename would exceed it. Keep the long fixture to test the real failure.
+    state = tmp_path / ("s" * (175 - len(str(tmp_path))))
+    sandbox._script_state = state
+    path = "/mnt/user-data/workspace/script.py"
+    with patch.object(sandbox, "_invoke", return_value={"result": "fixture-revision"}):
+        sandbox.write_file(path, "print('/mnt/user-data/outputs/file')")
+    assert sandbox._read_revision(path) == "fixture-revision"
+    assert not list(state.glob("*.tmp"))
 
 
 def test_cold_worker_script_write_needs_no_socket(tmp_path):
