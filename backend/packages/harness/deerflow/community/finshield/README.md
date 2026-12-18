@@ -2,12 +2,13 @@
 
 This development branch adds a native FinShield execution provider to DeerFlow.
 The Windows implementation runs command and file operations through an installed
-FinShield CLI in AppContainer. macOS and Linux implementations are pending.
+FinShield CLI in AppContainer. macOS uses native Seatbelt; Linux is pending.
+See [native configuration and acceptance](../../../../../docs/FINSHIELD_SANDBOX.md).
 
 The implementation lives in `deerflow-harness`; no separate adapter package or
 sandbox server is required. Development continues while
 [proposal #9420](https://github.com/bytedance/deer-flow/issues/9420) is open.
-The PR will be held until the macOS implementation is ready.
+A PR is deferred until native implementation and validation are ready.
 
 ## Windows configuration
 
@@ -107,12 +108,9 @@ executes it and reads its generated file. Only model responses use a fixed
 loopback HTTP fixture; sandbox execution is real. The selected policy's hash
 must remain unchanged.
 
-## macOS handoff
+## macOS
 
-Keep the provider's public import path and DeerFlow contracts stable. Add the
-native macOS runner beside the Windows worker and validate execution, file
-operations, timeouts and permission denials on macOS. Do not advertise macOS
-support or route it through a weaker backend before native checks pass. Linux
-needs its own implementation and native acceptance as well.
+See [native configuration and acceptance](../../../../../docs/FINSHIELD_SANDBOX.md)
+for the macOS runner, policy requirements, test command and remaining scope.
 
-Finish the macOS work on this development branch before opening the PR.
+Finish native validation on this development branch before opening the PR.

@@ -1,4 +1,4 @@
-"""Contract checks for the experimental Windows provider; no installed changes."""
+"""Contract checks for the native provider; no installed changes."""
 
 import io
 import json
@@ -15,6 +15,11 @@ from deerflow.community.finshield.provider import FinShieldSandbox, FinShieldSan
 
 
 class ProviderTests(unittest.TestCase):
+    def setUp(self):
+        platform = patch("deerflow.community.finshield.provider.sys.platform", "win32")
+        platform.start()
+        self.addCleanup(platform.stop)
+
     def settings(self, root):
         return dict(executable="finsafe.exe", effective="effective.yaml", python=sys.executable, shell="cmd.exe", workspace_root=root)
 
@@ -83,6 +88,56 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(invoke.call_args.kwargs["command"], "echo ok")
             self.assertEqual(invoke.call_args.kwargs["env"], {"DEERFLOW_USER_ID": "alice; one"})
             self.assertEqual(invoke.call_args.kwargs["unset_env"], ["DEERFLOW_CHANNEL_USER_ID"])
+
+    def test_linux_execution_is_explicitly_unsupported(self):
+        with patch("deerflow.community.finshield.provider.sys.platform", "linux"):
+            with self.assertRaisesRegex(RuntimeError, "Windows and macOS"):
+                FinShieldSandbox("test", "workspace", **{k: v for k, v in self.settings("workspace").items() if k != "workspace_root"})
+
+    def test_macos_transport_and_attestation(self):
+        with tempfile.TemporaryDirectory() as root, patch("deerflow.community.finshield.provider.sys.platform", "darwin"):
+            sandbox = FinShieldSandbox("test", root, **{k: v for k, v in self.settings(root).items() if k != "workspace_root"})
+            attestation = dict(backend="macos_seatbelt_sandbox_exec", seatbelt_mode="enforce", sandbox_status="sandbox_exec_launched", degraded_execution=False, seatbelt_profile_digest="sha256:" + "a" * 64)
+
+            def run(argv, **kwargs):
+                import hashlib
+
+                payload = Path(argv[-2]).read_bytes()
+                self.assertEqual(hashlib.sha256(payload).hexdigest(), argv[-1])
+                self.assertIn(b"owned-secret", payload)
+                self.assertNotIn("owned-secret", " ".join(argv))
+                self.assertIn("--policy", argv)
+                self.assertNotIn("--yaml-path", argv)
+                response = dict(seatbelt=True, result="ok", exit_code=0)
+                envelope = {"fallback_used": False, "resolved_host_profile": "mac-seatbelt", "inner": dict(attestation=attestation, exit_code=0, stdout=json.dumps(response))}
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"envelope": envelope}).encode(), b"")
+
+            with patch("deerflow.community.finshield.provider.subprocess.run", side_effect=run):
+                self.assertEqual(sandbox.execute_command("echo ok", env={"TOKEN": "owned-secret"}), "ok")
+                for key, value in (("backend", "host"), ("seatbelt_mode", "diagnostic"), ("degraded_execution", True), ("sandbox_status", None), ("seatbelt_profile_digest", "")):
+                    original = attestation[key]
+                    attestation[key] = value
+                    with self.assertRaisesRegex(RuntimeError, "Seatbelt"):
+                        sandbox.execute_command("echo ok", env={"TOKEN": "owned-secret"})
+                    attestation[key] = original
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_macos_worker_rejects_unconfined_execution(self):
+        from deerflow.community.finshield import macos_worker
+
+        with patch.object(macos_worker, "seatbelt_active", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "Seatbelt"):
+                macos_worker.main()
+
+    def test_macos_worker_rejects_modified_request(self):
+        from deerflow.community.finshield import macos_worker
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "request.json"
+            path.write_text("{}", encoding="utf-8")
+            with patch.object(macos_worker, "seatbelt_active", return_value=True), patch("sys.argv", ["worker", str(path), "0" * 64]):
+                with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
+                    macos_worker.main()
 
     def test_worker_reads_utf8_independent_of_windows_codepage(self):
         payload = json.dumps({"content": "集成成功"}, ensure_ascii=False).encode("utf-8")

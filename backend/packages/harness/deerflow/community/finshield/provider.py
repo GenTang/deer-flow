@@ -1,14 +1,17 @@
-"""Bridge DeerFlow's provider contract to the existing Windows run owner.
+"""Bridge DeerFlow's provider contract to the existing native run owners.
 
-Every tool operation, including file access, runs in AppContainer. This module
+Every tool operation, including file access, runs under native confinement. This module
 does not install FinShield, prepare permissions, or change Effective YAML.
 """
 
 import base64
+import hashlib
 import json
 import re
 import shlex
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 from deerflow.config import get_app_config
@@ -18,6 +21,7 @@ from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
 from deerflow.sandbox.sandbox_provider import SandboxProvider
 from deerflow.sandbox.search import GrepMatch
 
+_MACOS_WORKER = Path(__file__).with_name("macos_worker.py").read_text(encoding="utf-8")
 _WORKER = Path(__file__).with_name("windows_worker.py").read_text(encoding="utf-8")
 _IDENTITY_PREFIX = re.compile(
     r"^(?:export (?P<name>DEERFLOW_(?:CHANNEL_)?USER_ID)="
@@ -40,30 +44,61 @@ class FinShieldSandbox(Sandbox):
         self.shell = str(Path(shell))
         self._environment = dict(environment or {})
         self.last_attestation = None
+        self._platform = sys.platform
+        if self._platform not in {"win32", "darwin"}:
+            raise RuntimeError("FinShield provider supports native Windows and macOS only")
 
     def _invoke(self, action, **arguments):
         request = {"action": action, "root": str(self.root), "shell": self.shell, **arguments}
-        # Stdin keeps file content and request-scoped credentials out of argv.
-        completed = subprocess.run(
-            [self.executable, "--json", "--work-dir", str(self.root), "run", "--yaml-path", self.effective, "--", self.python, "-I", "-c", _WORKER],
-            input=json.dumps(request, ensure_ascii=False).encode("utf-8"),
-            capture_output=True,
-            cwd=self.root,
-            env=build_sandbox_env({"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}),
-        )
+        payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
+        request_path = None
+        try:
+            if self._platform == "darwin":
+                # macOS capture stdio closes stdin. Authenticate a short-lived
+                # request file instead; content and secrets never enter argv.
+                with tempfile.NamedTemporaryFile(dir=self.root, prefix=".finshield-", delete=False) as stream:
+                    request_path = Path(stream.name)
+                    stream.write(payload)
+                argv = [self.executable, "--json", "--policy", self.effective, "run", "--", self.python, "-I", "-c", _MACOS_WORKER, str(request_path), hashlib.sha256(payload).hexdigest()]
+            else:
+                argv = [self.executable, "--json", "--work-dir", str(self.root), "run", "--yaml-path", self.effective, "--", self.python, "-I", "-c", _WORKER]
+            completed = subprocess.run(
+                argv,
+                input=payload if self._platform == "win32" else None,
+                capture_output=True,
+                cwd=self.root,
+                env=build_sandbox_env({"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}),
+            )
+        finally:
+            if request_path is not None:
+                request_path.unlink(missing_ok=True)
         try:
             envelope = json.loads(completed.stdout)
         except (ValueError, UnicodeError) as error:
             raise RuntimeError(completed.stderr.decode("utf-8", errors="replace") or "FinShield returned no execution envelope") from error
         inner = envelope.get("envelope", {}).get("inner", {})
         attestation = inner.get("attestation", {})
-        if attestation.get("backend") != "windows_appcontainer" or attestation.get("degraded_execution") is not False:
+        if self._platform == "darwin":
+            valid = (
+                attestation.get("backend") == "macos_seatbelt_sandbox_exec"
+                and attestation.get("seatbelt_mode") == "enforce"
+                and attestation.get("sandbox_status") == "sandbox_exec_launched"
+                and envelope.get("envelope", {}).get("fallback_used") is False
+                and envelope.get("envelope", {}).get("resolved_host_profile") == "mac-seatbelt"
+                and attestation.get("degraded_execution", False) is False
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", attestation.get("seatbelt_profile_digest", ""))
+            )
+            if not valid:
+                raise RuntimeError("FinShield did not attest enforced macOS Seatbelt")
+        elif attestation.get("backend") != "windows_appcontainer" or attestation.get("degraded_execution") is not False:
             raise RuntimeError("FinShield did not attest an undegraded Windows AppContainer")
         self.last_attestation = attestation
         if inner.get("exit_code") != 0:
             raise RuntimeError(inner.get("stderr") or "FinShield worker failed")
         result = json.loads(inner["stdout"])
-        if result.get("appcontainer") is not True:
+        if self._platform == "darwin" and result.get("seatbelt") is not True:
+            raise RuntimeError("Worker is not confined by Seatbelt")
+        if self._platform == "win32" and result.get("appcontainer") is not True:
             raise RuntimeError("Worker token is not an AppContainer")
         if "error" in result:
             error_type = {"FileNotFoundError": FileNotFoundError, "PermissionError": PermissionError, "ValueError": ValueError}.get(result.get("error_type"), OSError)
@@ -164,7 +199,7 @@ class FinShieldSandboxProvider(SandboxProvider):
         return None
 
     def release(self, sandbox_id):
-        # Every call's native Job is already closed. Keep workspace continuity.
+        # Every call's native execution is already finished. Keep workspace continuity.
         pass
 
     def shutdown(self):

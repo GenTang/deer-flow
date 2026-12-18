@@ -15,8 +15,10 @@ def make_provider(root):
     return FinShieldSandboxProvider(executable="finsafe.exe", effective="effective.yaml", python="python.exe", shell="cmd.exe", workspace_root=root)
 
 
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
 @pytest.mark.asyncio
-async def test_finshield_acquire_async_runs_io_off_loop(tmp_path, monkeypatch):
+async def test_finshield_acquire_async_runs_io_off_loop(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr("deerflow.community.finshield.provider.sys.platform", platform)
     calls = []
     loop_thread = threading.get_ident()
 
@@ -31,6 +33,12 @@ async def test_finshield_acquire_async_runs_io_off_loop(tmp_path, monkeypatch):
                 }
             }
         }
+        if platform == "darwin":
+            envelope["envelope"].update(fallback_used=False, resolved_host_profile="mac-seatbelt")
+            envelope["envelope"]["inner"].update(
+                stdout=json.dumps({"seatbelt": True, "result": None}),
+                attestation={"backend": "macos_seatbelt_sandbox_exec", "seatbelt_mode": "enforce", "sandbox_status": "sandbox_exec_launched", "seatbelt_profile_digest": "sha256:" + "a" * 64},
+            )
         return subprocess.CompletedProcess(command, 0, json.dumps(envelope).encode(), b"")
 
     monkeypatch.setattr("deerflow.community.finshield.provider.subprocess.run", run)
