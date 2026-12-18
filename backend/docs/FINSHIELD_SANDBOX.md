@@ -21,6 +21,7 @@ sandbox:
   python: /path/to/protected-venv/bin/python
   shell: /bin/bash
   workspace_root: /path/to/deerflow-workspaces
+  request_timeout: 30
   bash_command_timeout: 30
 ```
 
@@ -44,10 +45,33 @@ also removes it on failure. File contents and per-call environment values stay
 out of argv. Requests are ephemeral, not a persistent secret store. Windows
 continues to use stdin and AppContainer token verification.
 
-Command timeouts use DeerFlow's POSIX process-group termination and report exit
-124. The wrapper policy's own timeout remains an independent upper limit; choose
-it long enough for worker startup and command cleanup. Background execution and
-cancellation across separate operations do not gain a persistent session owner.
+## Timeouts and retained files
+
+`sandbox.request_timeout` sets the CLI deadline in seconds for bootstrap and
+each file operation, including deletion. The default is 30 seconds. For a
+shell command the provider adds this allowance for startup and cleanup to
+the command timeout, which defaults to `sandbox.bash_command_timeout` (600
+seconds). Both values must be positive and finite. A worker command timeout
+reports exit 124. If the CLI itself times out, the provider terminates the
+launcher and raises a transport error. The wrapper policy can impose a
+shorter deadline.
+
+The provider serializes acquisition, release and deletion for each user and
+thread. Release mirrors regular files in `/mnt/user-data/outputs` to the
+owner's Gateway outputs directory before dropping the in-memory client.
+The next acquisition reopens the same workspace. Shutdown closes the
+provider and retains working files. Keep the Gateway data directory outside
+the policy's writable roots.
+
+Mirroring is best effort and uses the same publication limits as OpenSandbox.
+Each release allows 120 seconds, a 512 KiB listing, 2,000 files and 512 MiB of
+data, up to 100 MiB per file. Failed transfers preserve the previous complete
+copy. A remote file's disappearance leaves any published copy in place.
+
+Deleting an upload removes the sandbox copy. If the worker cannot remove
+it, acquisition retries before returning a client, preserving any replacement
+uploaded under that name. Deleting a thread removes its retained workspace
+even after a Gateway restart. If cleanup fails, retry the thread deletion.
 
 ## Native acceptance
 
@@ -78,10 +102,9 @@ nine-check native acceptance suite.
 
 Policy permissions determine kernel isolation. Separate user/thread directories
 provide path partitioning, not kernel isolation from other thread directories
-covered by the same policy. Workspaces survive release and shutdown. Skills
-projection, upload/output synchronization and cancellation integration remain
-pending. Additional Linux distributions remain unverified. Windows native acceptance must run on Windows;
-the portable contract suite verifies its protocol on other hosts.
+covered by the same policy. Skills projection and command cancellation remain
+pending. Additional Linux distributions remain unverified. Run Windows native
+acceptance on Windows. The portable suite checks its protocol on other hosts.
 
 ## Linux configuration and functional check
 

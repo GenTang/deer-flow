@@ -7,24 +7,35 @@ does not install FinShield, prepare permissions, or change Effective YAML.
 import base64
 import hashlib
 import json
+import logging
+import math
 import os
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from functools import cache
 from pathlib import Path
 
 from deerflow.config import get_app_config
+from deerflow.config.paths import get_paths
+from deerflow.sandbox.acquire_serialization import AcquireSerializer, AcquireSerializerClosed
 from deerflow.sandbox.env_policy import build_sandbox_env
 from deerflow.sandbox.identity import derive_sandbox_scope_token
+from deerflow.sandbox.local.local_sandbox import DEFAULT_COMMAND_TIMEOUT_SECONDS, LocalSandbox
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
 from deerflow.sandbox.sandbox_provider import SandboxProvider
 from deerflow.sandbox.search import GrepMatch
 
-_LINUX_WORKER = Path(__file__).with_name("linux_worker.py").read_text(encoding="utf-8")
-_MACOS_WORKER = Path(__file__).with_name("macos_worker.py").read_text(encoding="utf-8")
-_WORKER = Path(__file__).with_name("windows_worker.py").read_text(encoding="utf-8")
+from .cleanup import delete_storage, delete_upload, retry_upload_deletions, validate_root
+from .files import FinShieldFiles
+
+logger = logging.getLogger(__name__)
+_DEFAULT_REQUEST_TIMEOUT = 30
+_WORKERS = {"linux": "linux_worker.py", "darwin": "macos_worker.py", "win32": "windows_worker.py"}
 _IDENTITY_PREFIX = re.compile(
     r"^(?:export (?P<name>DEERFLOW_(?:CHANNEL_)?USER_ID)="
     r"(?P<value>(?:[^;'\"\s]+|'[^']*'|\"[^\"]*\")+)"
@@ -32,12 +43,68 @@ _IDENTITY_PREFIX = re.compile(
 )
 
 
-class FinShieldSandbox(Sandbox):
+@cache
+def _worker_source(platform: str) -> str:
+    # Cold imports may run on the event loop. Read only the requested worker
+    # on the synchronous invocation path, including the first bootstrap.
+    return Path(__file__).with_name(_WORKERS[platform]).read_text(encoding="utf-8")
+
+
+def _positive_seconds(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"FinShield {name} must be positive finite seconds")
+    return float(value)
+
+
+def _run_cli(argv: list[str], *, input: bytes | None, cwd: Path, timeout: float) -> subprocess.CompletedProcess:
+    # Keep the launcher and its descendants in an owned group. A launcher
+    # timeout is a transport failure, never evidence of a payload exit 124.
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=build_sandbox_env({"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}),
+        start_new_session=os.name == "posix",
+    ) as process:
+        # On Windows communicate() writes stdin synchronously before checking
+        # its deadline. A CLI stalled before reading a large upload can fill
+        # the pipe. A watchdog must be able to terminate it during that write.
+        expired = threading.Event()
+
+        def abort_windows_launch():
+            expired.set()
+            if process.poll() is None:
+                LocalSandbox._terminate_windows_process_tree(process)
+
+        watchdog = None
+        if os.name == "nt":
+            watchdog = threading.Timer(timeout, abort_windows_launch)
+            watchdog.start()
+        try:
+            stdout, stderr = process.communicate(input=input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            expired.set()
+            if watchdog is None:
+                LocalSandbox._terminate_process_group(process, process.pid)
+            else:
+                watchdog.join()
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+                watchdog.join()
+        if expired.is_set():
+            raise TimeoutError(f"FinShield CLI timed out after {timeout:g} seconds")
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+class FinShieldSandbox(FinShieldFiles, Sandbox):
     artifact_root = "/mnt/user-data"
     persistent_shell_sessions = False
     marks_read_failures = True
 
-    def __init__(self, id, root, *, executable, effective, python, shell, environment=None):
+    def __init__(self, id, root, *, executable, effective, python, shell, environment=None, request_timeout=_DEFAULT_REQUEST_TIMEOUT, bash_command_timeout=DEFAULT_COMMAND_TIMEOUT_SECONDS):
         super().__init__(id)
         self.root = Path(root)
         self.executable = str(Path(executable))
@@ -45,12 +112,20 @@ class FinShieldSandbox(Sandbox):
         self.python = str(Path(python))
         self.shell = str(Path(shell))
         self._environment = dict(environment or {})
+        self._request_timeout = _positive_seconds("request_timeout", request_timeout)
+        self._command_timeout = _positive_seconds("bash_command_timeout", bash_command_timeout)
+        self._script_state: Path | None = None
+        self._revisions: dict[str, str] = {}
         self.last_attestation = None
         self._platform = sys.platform
-        if self._platform not in {"win32", "darwin", "linux"}:
+        if self._platform not in _WORKERS:
             raise RuntimeError("FinShield provider supports native Windows, macOS and Linux only")
 
-    def _invoke(self, action, **arguments):
+    def _invoke(self, action, *, deadline=None, **arguments):
+        worker = _worker_source(self._platform)
+        budget = self._request_timeout
+        if action == "execute_command":
+            budget += arguments["timeout"]
         request = {"action": action, "root": str(self.root), "shell": self.shell, **arguments}
         if self._platform == "linux":
             request["parent_mount_namespace"] = os.readlink("/proc/self/ns/mnt")
@@ -63,16 +138,14 @@ class FinShieldSandbox(Sandbox):
                 with tempfile.NamedTemporaryFile(dir=self.root, prefix=".finshield-", delete=False) as stream:
                     request_path = Path(stream.name)
                     stream.write(payload)
-                argv = [self.executable, "--json", "--policy", self.effective, "run", "--", self.python, "-I", "-c", _MACOS_WORKER if self._platform == "darwin" else _LINUX_WORKER, str(request_path), hashlib.sha256(payload).hexdigest()]
+                argv = [self.executable, "--json", "--policy", self.effective, "run", "--", self.python, "-I", "-c", worker, str(request_path), hashlib.sha256(payload).hexdigest()]
             else:
-                argv = [self.executable, "--json", "--work-dir", str(self.root), "run", "--yaml-path", self.effective, "--", self.python, "-I", "-c", _WORKER]
-            completed = subprocess.run(
-                argv,
-                input=payload if self._platform == "win32" else None,
-                capture_output=True,
-                cwd=self.root,
-                env=build_sandbox_env({"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}),
-            )
+                argv = [self.executable, "--json", "--work-dir", str(self.root), "run", "--yaml-path", self.effective, "--", self.python, "-I", "-c", worker]
+            if deadline is not None:
+                budget = min(budget, deadline - time.monotonic())
+                if budget <= 0:
+                    raise TimeoutError("FinShield operation deadline expired")
+            completed = _run_cli(argv, input=payload if self._platform == "win32" else None, cwd=self.root, timeout=budget)
         finally:
             if request_path is not None:
                 request_path.unlink(missing_ok=True)
@@ -125,6 +198,7 @@ class FinShieldSandbox(Sandbox):
 
     def execute_command(self, command, env=None, timeout=None):
         _validate_extra_env(env)
+        timeout = self._command_timeout if timeout is None else _positive_seconds("timeout", timeout)
         env = {**self._environment, **(env or {})}
         unset_env = []
         # DeerFlow's builtin bash tool prefixes these informational identities
@@ -142,15 +216,6 @@ class FinShieldSandbox(Sandbox):
             command = command[len(workspace_prefix) :]
         result = self._invoke("execute_command", command=command, env=env, timeout=timeout, unset_env=unset_env)
         return CommandOutput(result["result"], result["exit_code"])
-
-    def read_file(self, path, start_line=None, end_line=None):
-        return self._invoke("read_file", path=path, start_line=start_line, end_line=end_line)["result"]
-
-    def write_file(self, path, content, append=False):
-        self._invoke("write_file", path=path, content=content, append=append)
-
-    def update_file(self, path, content):
-        self._invoke("update_file", path=path, content=base64.b64encode(content).decode("ascii"))
 
     def download_file(self, path, *, max_bytes=None):
         result = self._invoke("download_file", path=path, max_bytes=max_bytes)
@@ -170,56 +235,128 @@ class FinShieldSandbox(Sandbox):
 
 
 class FinShieldSandboxProvider(SandboxProvider):
-    """Single-process prototype, using the user's existing prepared policy.
-
-    Native shell semantics are explicit in `shell`; no Bash emulation or
-    automatic switch to WSL is performed. Skills and artifact mirroring remain
-    outside this first provider-level validation.
-    """
+    """Thread-scoped native workers using the operator's existing policy."""
 
     needs_upload_permission_adjustment = False
 
-    def __init__(self, *, executable=None, effective=None, python=None, shell=None, workspace_root=None, environment=None):
+    def __init__(self, *, executable=None, effective=None, python=None, shell=None, workspace_root=None, environment=None, request_timeout=None, bash_command_timeout=None):
         values = dict(executable=executable, effective=effective, python=python, shell=shell, workspace_root=workspace_root)
         if any(value is None for value in values.values()):
             settings = get_app_config().sandbox
             values = {key: value if value is not None else getattr(settings, key, None) for key, value in values.items()}
             if environment is None:
                 environment = settings.environment
+            if request_timeout is None:
+                request_timeout = getattr(settings, "request_timeout", None)
+            if bash_command_timeout is None:
+                bash_command_timeout = getattr(settings, "bash_command_timeout", None)
         if any(value is None for value in values.values()):
             raise ValueError("FinShield needs executable, effective, python, shell and workspace_root")
         self._root = Path(values.pop("workspace_root")).absolute()
         _validate_extra_env(environment)
-        self._settings = {**values, "environment": dict(environment or {})}
-        self._sandboxes = {}
-        self._owners = {}
+        self._settings = {
+            **values,
+            "environment": dict(environment or {}),
+            "request_timeout": _DEFAULT_REQUEST_TIMEOUT if request_timeout is None else _positive_seconds("request_timeout", request_timeout),
+            "bash_command_timeout": DEFAULT_COMMAND_TIMEOUT_SECONDS if bash_command_timeout is None else _positive_seconds("bash_command_timeout", bash_command_timeout),
+        }
+        self._acquire_serializer: AcquireSerializer[str] = AcquireSerializer(thread_name_prefix="finshield-acquire")
+        self._lock = threading.Lock()
+        self._closed = False
+        self._active: dict[str, tuple[FinShieldSandbox, str, str]] = {}
 
-    def acquire(self, thread_id=None, *, user_id=None):
+    @staticmethod
+    def _scope(thread_id, user_id):
         if not thread_id or not user_id:
             raise ValueError("FinShield needs an explicit user_id and thread_id")
-        owner = (user_id, thread_id)
-        id = derive_sandbox_scope_token(user_id=user_id, thread_id=thread_id)
-        if id not in self._sandboxes:
-            root = self._root / id
-            root.mkdir(parents=True, exist_ok=True)
-            sandbox = FinShieldSandbox(id, root, **self._settings)
+        return derive_sandbox_scope_token(user_id=user_id, thread_id=thread_id)
+
+    def _require_open(self):
+        if self._closed:
+            raise RuntimeError("FinShield provider has been shut down")
+
+    def acquire(self, thread_id=None, *, user_id=None):
+        key = self._scope(thread_id, user_id)
+        with self._acquire_serializer.hold(key):
+            with self._lock:
+                self._require_open()
+                if key in self._active:
+                    return key
+            root = self._root / key
+            if not validate_root(root):
+                root.mkdir(parents=True, exist_ok=True)
+                validate_root(root)
+            sandbox = FinShieldSandbox(key, root, **self._settings)
+            sandbox._script_state = get_paths().thread_dir(thread_id, user_id=user_id) / "finshield-scripts"
             sandbox._invoke("bootstrap")
-            self._sandboxes[id] = sandbox
-            self._owners[id] = owner
-        return id
+            retry_upload_deletions(sandbox, thread_id=thread_id, user_id=user_id)
+            with self._lock:
+                self._require_open()
+                self._active[key] = (sandbox, thread_id, user_id)
+            return key
+
+    async def acquire_async(self, thread_id=None, *, user_id=None):
+        return await self._acquire_serializer.run_on_executor(self.acquire, thread_id, user_id=user_id)
 
     def get(self, sandbox_id):
-        return self._sandboxes.get(sandbox_id)
+        with self._lock:
+            entry = self._active.get(sandbox_id)
+            return entry[0] if entry else None
 
     def get_scoped(self, sandbox_id, *, thread_id, user_id):
-        if self._owners.get(sandbox_id) == (user_id, thread_id):
-            return self.get(sandbox_id)
-        return None
+        with self._lock:
+            entry = self._active.get(sandbox_id)
+            return entry[0] if entry and entry[1:] == (thread_id, user_id) else None
+
+    def delete_thread_upload(self, thread_id, filename, *, user_id):
+        key = self._scope(thread_id, user_id)
+        with self._acquire_serializer.hold(key):
+            with self._lock:
+                self._require_open()
+            sandbox = self.get(key) or FinShieldSandbox(key, self._root / key, **self._settings)
+            try:
+                delete_upload(sandbox, filename, thread_id=thread_id, user_id=user_id)
+            except Exception:
+                # The next acquire must retry before any tool can reuse this copy.
+                with self._lock:
+                    self._active.pop(key, None)
+                raise
+
+    def delete_thread_storage(self, thread_id, *, user_id):
+        key = self._scope(thread_id, user_id)
+        with self._acquire_serializer.hold(key):
+            with self._lock:
+                self._require_open()
+                entry = self._active.pop(key, None)
+            delete_storage(entry[0] if entry else FinShieldSandbox(key, self._root / key, **self._settings))
 
     def release(self, sandbox_id):
-        # Every call's native execution is already finished. Keep workspace continuity.
-        pass
+        from .sync import sync_outputs_to_host
+
+        try:
+            with self._acquire_serializer.hold(sandbox_id):
+                with self._lock:
+                    entry = self._active.get(sandbox_id)
+                if entry is None:
+                    return
+                sandbox, thread_id, user_id = entry
+                try:
+                    sync_outputs_to_host(sandbox, thread_id=thread_id, user_id=user_id)
+                except Exception:
+                    logger.warning("Failed to synchronize FinShield outputs for %s", sandbox_id, exc_info=True)
+                finally:
+                    # The workspace persists on disk. No native client needs parking.
+                    with self._lock:
+                        self._active.pop(sandbox_id, None)
+        except AcquireSerializerClosed:
+            # A late lease release after shutdown has nothing left to retire.
+            return
+
+    def reset(self):
+        self.shutdown()
 
     def shutdown(self):
-        self._sandboxes.clear()
-        self._owners.clear()
+        with self._lock:
+            self._closed = True
+            self._active.clear()
+        self._acquire_serializer.close()

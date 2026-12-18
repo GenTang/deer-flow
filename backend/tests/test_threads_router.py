@@ -551,17 +551,25 @@ def test_delete_thread_route_does_not_start_a_provider_without_retained_storage(
     start_provider.assert_not_called()
 
 
-@pytest.mark.parametrize("cold_start", [False, True])
-def test_delete_thread_route_deletes_sandbox_files_before_local_data(tmp_path, sandbox_provider, monkeypatch, cold_start):
+@pytest.mark.parametrize(
+    "cold_config",
+    [
+        None,
+        {"use": "deerflow.community.opensandbox:OpenSandboxProvider", "thread_workspace": {"size": "2Gi"}},
+        {"use": "deerflow.community.finshield:FinShieldSandboxProvider", "workspace_root": "workspaces"},
+    ],
+)
+def test_delete_thread_route_deletes_sandbox_files_before_local_data(tmp_path, sandbox_provider, monkeypatch, cold_config):
     paths, user_id, app = _delete_thread_route_setup(tmp_path)
     thread_dir = paths.thread_dir("thread-route", user_id=user_id)
     local_data_at_call: list[bool] = []
     sandbox_provider.on_call = lambda: local_data_at_call.append(thread_dir.exists())
-    if cold_start:
+    if cold_config:
+        from app.gateway.deps import _thread_workspace_config
         from deerflow.config.app_config import AppConfig, peek_current_app_config
 
-        config = AppConfig.model_validate({"sandbox": {"use": "deerflow.community.opensandbox:OpenSandboxProvider", "thread_workspace": {"size": "2Gi"}}})
-        app.state.thread_workspace_config = config
+        config = AppConfig.model_validate({"sandbox": cold_config})
+        app.state.thread_workspace_config = _thread_workspace_config(config)
 
         def initialize_provider():
             assert peek_current_app_config() is config

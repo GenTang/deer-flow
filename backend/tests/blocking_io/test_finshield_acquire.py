@@ -1,4 +1,4 @@
-"""FinShield's inherited async lifecycle must keep filesystem/process IO off-loop."""
+"""FinShield's async lifecycle must keep filesystem/process IO off-loop."""
 
 import asyncio
 import json
@@ -18,6 +18,7 @@ def make_provider(root):
 @pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
 @pytest.mark.asyncio
 async def test_finshield_acquire_async_runs_io_off_loop(tmp_path, monkeypatch, platform):
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "gateway"))
     monkeypatch.setattr("deerflow.community.finshield.provider.sys.platform", platform)
     if platform == "linux":
         monkeypatch.setattr("deerflow.community.finshield.provider.os.readlink", lambda _: "mnt:[1]")
@@ -48,7 +49,7 @@ async def test_finshield_acquire_async_runs_io_off_loop(tmp_path, monkeypatch, p
             )
         return subprocess.CompletedProcess(command, 0, json.dumps(envelope).encode(), b"")
 
-    monkeypatch.setattr("deerflow.community.finshield.provider.subprocess.run", run)
+    monkeypatch.setattr("deerflow.community.finshield.provider._run_cli", run)
     provider = make_provider(tmp_path)
     sandbox_id = await provider.acquire_async("thread", user_id="user")
     assert await asyncio.to_thread((tmp_path / sandbox_id).is_dir)
@@ -62,4 +63,19 @@ async def test_finshield_sync_acquire_on_loop_trips_gate(tmp_path):
     provider = make_provider(tmp_path)
     with pytest.raises(BlockingError):
         provider.acquire("thread", user_id="user")
+    provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_finshield_cold_load_on_event_loop(tmp_path, monkeypatch):
+    import importlib
+    import sys
+
+    from deerflow.community import finshield
+
+    # Reimport under the detector without mutating the module used by other tests.
+    monkeypatch.delitem(sys.modules, "deerflow.community.finshield.provider")
+    monkeypatch.delattr(finshield, "provider")
+    module = importlib.import_module("deerflow.community.finshield.provider")
+    provider = module.FinShieldSandboxProvider(executable="cli", effective="policy", python="python", shell="shell", workspace_root=tmp_path)
     provider.shutdown()

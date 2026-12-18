@@ -30,6 +30,8 @@ sandbox:
   python: C:/path/to/protected-venv/Scripts/python.exe
   shell: C:/Windows/System32/cmd.exe
   workspace_root: C:/projects/deerflow-workspaces
+  request_timeout: 30
+  bash_command_timeout: 600
   # environment:
   #   PYTHONUNBUFFERED: "1"
 ```
@@ -70,14 +72,16 @@ per-call values override them. Host credentials are scrubbed through DeerFlow's
 shared subprocess environment policy.
 
 Each operation's processes are owned by FinShield's existing execution Job.
-Release retains working files; shutdown drops provider references and also
-retains files. The provider does not run persistent shell sessions or delete
-workspaces automatically.
+Release mirrors outputs to the Gateway before dropping the in-memory client.
+Working files survive release and shutdown. Gateway upload and thread
+deletion also remove the corresponding sandbox data. See
+[timeouts and retained files](../../../../../docs/FINSHIELD_SANDBOX.md#timeouts-and-retained-files)
+for the CLI time allowance, output transfer limits and retry behavior.
 
 The selected FinShield policy owns filesystem access. Separate thread
 directories do not establish kernel-enforced isolation between users or
-threads. Skills projection/isolation, upload/output synchronization and command
-cancellation integration are not implemented in this first slice.
+threads. Skills projection, skill isolation and command cancellation remain
+pending.
 
 ## Tests
 
