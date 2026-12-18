@@ -79,6 +79,9 @@ class ProviderTests(unittest.TestCase):
         result = {"envelope": {"inner": {"exit_code": 0, "stdout": json.dumps({"appcontainer": True, "result": "ok", "exit_code": 0}), "attestation": {"backend": "windows_appcontainer", "degraded_execution": False}}}}
         with patch("deerflow.community.finshield.provider._run_cli", return_value=subprocess.CompletedProcess([], 0, json.dumps(result).encode(), b"")) as run:
             self.assertEqual(sandbox.execute_command("echo ok", env={"DEMO_TOKEN": "owned-secret"}), "ok")
+            argv = run.call_args.args[0]
+            self.assertLess(argv.index("--stdio"), argv.index("--"))
+            self.assertEqual(argv[argv.index("--stdio") + 1], "capture")
             self.assertNotIn("owned-secret", " ".join(run.call_args.args[0]))
             self.assertIn(b"owned-secret", run.call_args.kwargs["input"])
 
@@ -115,6 +118,8 @@ class ProviderTests(unittest.TestCase):
                 self.assertNotIn("owned-secret", " ".join(argv))
                 self.assertIn("--policy", argv)
                 self.assertNotIn("--yaml-path", argv)
+                self.assertLess(argv.index("--stdio"), argv.index("--"))
+                self.assertEqual(argv[argv.index("--stdio") + 1], "capture")
                 response = dict(seatbelt=True, result="ok", exit_code=0)
                 envelope = {"fallback_used": False, "resolved_host_profile": "mac-seatbelt", "inner": dict(attestation=attestation, exit_code=0, stdout=json.dumps(response))}
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"envelope": envelope}).encode(), b"")
@@ -138,6 +143,8 @@ class ProviderTests(unittest.TestCase):
             def run(argv, **kwargs):
                 payload = json.loads(Path(argv[-2]).read_bytes())
                 self.assertEqual(payload["parent_mount_namespace"], "mnt:[1]")
+                self.assertLess(argv.index("--stdio"), argv.index("--"))
+                self.assertEqual(argv[argv.index("--stdio") + 1], "capture")
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"envelope": envelope}).encode(), b"")
 
             with patch("deerflow.community.finshield.provider._run_cli", side_effect=run):
