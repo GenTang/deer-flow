@@ -309,3 +309,15 @@ def test_rendered_allowed_tools_are_labeled_compatibility_metadata():
     assert "Allowed tools (compatibility metadata, not enforced): read_file" in rendered
     # The label makes clear the declaration does not restrict or grant tools.
     assert "not enforced" in rendered
+
+
+def test_skills_package_keeps_lazy_tool_and_installer_exports():
+    import deerflow.skills as skills
+    from deerflow.skills import describe, installer
+
+    for name in ("SkillSearchSetup", "build_describe_skill_tool", "build_skill_search_setup"):
+        assert getattr(skills, name) is getattr(describe, name)
+    for name in ("SkillAlreadyExistsError", "SkillSecurityScanError"):
+        assert getattr(skills, name) is getattr(installer, name)
+    with pytest.raises(AttributeError):
+        getattr(skills, "unknown_export")

@@ -527,5 +527,33 @@ def test_output_budget_preserves_previous_complete_copy(finshield_provider, monk
     assert provider.get(sandbox.id) is None
 
 
+def test_cold_worker_script_write_needs_no_socket(tmp_path):
+    # Match the isolated interpreter used by the native launcher. Import caches
+    # from the pytest process would hide import-time networking.
+    probe = """
+import sys
+
+sockets = []
+def audit(event, args):
+    if event == "socket.__new__":
+        sockets.append(event)
+        raise AssertionError("Unexpected socket in file worker")
+
+sys.addaudithook(audit)
+from deerflow.community.finshield.linux_worker import linux_confinement_active
+assert "deerflow.community.finshield.provider" not in sys.modules
+from deerflow.community.finshield.worker import dispatch
+request = {"root": sys.argv[1], "shell": "unused"}
+dispatch(dict(request, action="bootstrap"))
+path = "/mnt/user-data/workspace/test.py"
+dispatch(dict(request, action="write_file", path=path, content="print(1)"))
+assert not sockets
+assert not {"requests", "urllib3"}.intersection(sys.modules)
+"""
+    completed = subprocess.run([sys.executable, "-I", "-c", probe, str(tmp_path)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stderr
+    assert (tmp_path / "workspace" / "test.py").read_bytes() == b"print(1)"
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 No installation, Prepare, UAC, credential access, or user policy changes.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -48,7 +49,13 @@ class ClientProbe(unittest.TestCase):
         )
         denied = Path(settings["python"]).parent / ("owned-denied-" + uuid.uuid4().hex)
         self.assertFalse(denied.exists())
-        denial_code = "from pathlib import Path; Path(" + repr(str(denied)) + ").write_text('must fail')"
+        denial_code = f"""from pathlib import Path
+try:
+    Path({str(denied)!r}).write_text('must fail')
+except OSError as exc:
+    print('DENIED_ERRNO', exc.errno)
+    raise
+"""
         calls = [
             ("write_file", {"path": "/mnt/user-data/workspace/client_probe.py", "content": script}),
             ("bash", {"command": shlex.join([str(Path(settings["python"])), "/mnt/user-data/workspace/client_probe.py"])}),
@@ -138,7 +145,15 @@ class ClientProbe(unittest.TestCase):
             if sys.platform == "darwin":
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
-            self.assertIn("PermissionError", tool_results[4]["content"])
+            # A read-only bubblewrap mount can reject the write before Landlock.
+            denial = tool_results[4]["content"]
+            denial_errno = re.search(r"DENIED_ERRNO (\d+)", denial)
+            self.assertIsNotNone(denial_errno, denial)
+            expected = {errno.EPERM, errno.EACCES}
+            if sys.platform == "linux":
+                expected.add(errno.EROFS)
+            self.assertIn(int(denial_errno[1]), expected)
+            self.assertIn("Exit Code: 1", denial)
             self.assertFalse(denied.exists())
             self.assertEqual(len(requests), len(calls) + 1)
             provider = get_sandbox_provider()

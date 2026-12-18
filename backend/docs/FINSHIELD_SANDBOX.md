@@ -1,9 +1,8 @@
 # Native FinShield sandbox
 
 The community provider `deerflow.community.finshield:FinShieldSandboxProvider`
-supports Windows AppContainer and macOS Seatbelt. A Linux bubblewrap path is
-implemented; its native acceptance is blocked by the CLI compatibility issue
-described below.
+supports Windows AppContainer and macOS Seatbelt. Linux bubblewrap requires
+the corrected CLI and matching seccomp profile described below.
 The provider uses the installed CLI and never installs software, changes licensing,
 prepares permissions, or enables fallback execution.
 
@@ -110,8 +109,9 @@ acceptance on Windows. The portable suite checks its protocol on other hosts.
 
 Linux uses the same five configuration fields. Set `effective` to a Linux
 local-wrapper policy resolving to `linux-desktop-isolated`, with fallback disabled,
-user namespaces enabled and seccomp enforced. Set `shell` to `/bin/bash` and
-`python` to the installed protected Linux environment. The provider rejects
+user namespaces enabled and seccomp enforced. Select the shell and seccomp
+profile together. Use a protected Python environment with the harness installed
+from a wheel so the worker can run without access to a source checkout. The provider rejects
 non-bubblewrap execution, policy-only boundaries and degraded attestations.
 The Linux worker independently checks that its mount namespace differs from the
 launcher's, effective capabilities are empty, `no_new_privs` is active and seccomp
@@ -135,7 +135,7 @@ execution, and the worker requires an empty effective capability set. These
 Docker options belong to the isolated test fixture, not DeerFlow configuration.
 
 For CLI releases whose Linux hardening is configured through host environment,
-start DeerFlow with `FINSAFE_BWRAP_USERNS=on`,
+start DeerFlow with `FINSAFE_BWRAP_USERNS=on`, `FINSAFE_BWRAP_HARDEN_ARGV=on`,
 `FINSAFE_BWRAP_SECCOMP=enforce`, and `FINSAFE_BWRAP_SECCOMP_PROFILE` pointing to
 an installed protected FinShield seccomp profile. These are launcher settings,
 not per-command `sandbox.environment` values. The worker rejects missing
@@ -144,15 +144,32 @@ a delegated writable cgroup v2 subtree and the installed helper/supervisor.
 The Docker fixture delegates only its own private cgroup namespace to its test
 user; no host authorization or license is changed.
 
-### Current Linux acceptance blocker
+### CLI and policy compatibility
 
-The Linux archive published under FinShield release v0.12.7 contains a CLI that
-reports 0.12.6. With `FINSAFE_BWRAP_SECCOMP=enforce`, it emits
-`--keep-fd N --seccomp N`; Debian bubblewrap 0.12.0 rejects `--keep-fd` before
-launching the worker. The archive also needs a separately installed seccomp
-profile. Native DeerFlowClient acceptance therefore remains **unpassed** with
-this published installation. The provider rejects the launch and keeps the
-namespace/seccomp requirements; it does not turn hardening off to pass a test.
-Use a corrected FinShield installation and rerun the Linux live test before
-advertising this Linux path as supported. The default CLI mode with seccomp off
-is deliberately rejected by this provider.
+The Linux x86_64 archive tested from release v0.12.7 reports 0.12.6.
+It emits `--keep-fd N --seccomp N`, which Debian bubblewrap 0.12.0 rejects.
+Use a CLI that passes the inherited filter with `--seccomp N` alone. Install
+its matching helper, supervisor, Landlock shim and updated profile. The
+published archive still fails this check.
+
+The Debian 13 ARM64 fixture passed the live test with a locally corrected
+CLI. Its wrapper disabled fallback, set `network: none`, allowed writes only
+to the test workspace and allowed reads of the protected runtime and the
+sandbox's private `/proc`. Enable argv hardening so bubblewrap mounts fresh
+procfs inside the new PID namespace. The worker reads `/proc/self/status` and
+checks its mount namespace before it processes a request.
+
+Start with the corrected FinShield `bwrap-no-network.json`. The filter must
+allow `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`
+because the shim applies filesystem restrictions after the filter is installed.
+Include `flistxattr` in the workload profile so atomic file replacements can
+read metadata through an open descriptor. Keep socket creation and network I/O
+outside the allowlist. The tested shell choices were:
+
+- `/bin/dash` with `"mismatch_action": "kill_process"` for POSIX commands.
+- `/bin/bash` with `"mismatch_action": {"errno": 1}` for Bash commands. Debian
+  Bash attempts a local socket during startup. This profile denies every
+  unlisted syscall with `EPERM` and lets the caller handle the error.
+
+Keep the chosen profile outside writable paths and check its digest in the
+launch attestation. Re-run the live test after changing the CLI or policy.
